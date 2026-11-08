@@ -10,6 +10,9 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 
+#define AK7375_RESUME_RETRIES		20
+#define AK7375_RESUME_RETRY_US		2000
+
 struct ak73xx_chipdef {
 	u8 reg_position;
 	u8 reg_cont;
@@ -292,7 +295,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
 	const struct ak73xx_chipdef *cdef = ak7375_dev->cdef;
-	int ret, val;
+	int ret, val, retries;
 
 	if (ak7375_dev->active)
 		return 0;
@@ -305,12 +308,30 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	/* Wait for vcm to become ready */
 	usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
 
-	ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
-			       cdef->mode_active, 1);
+	/*
+	 * The first transfer after the bus supply comes up can time out
+	 * (seen with AK7377 modules on the CCI of SM8250), so retry the
+	 * first command for a while before giving up.
+	 */
+	for (retries = 0; retries < AK7375_RESUME_RETRIES; retries++) {
+		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+				       cdef->mode_active, 1);
+		if (!ret)
+			break;
+		usleep_range(AK7375_RESUME_RETRY_US,
+			     AK7375_RESUME_RETRY_US + 500);
+	}
 	if (ret) {
 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
+		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+				       ak7375_dev->supplies);
 		return ret;
 	}
+	if (retries)
+		dev_dbg(dev, "ready after %d retries\n", retries);
+
+	/* The first position write right after leaving standby can be NACKed */
+	usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
 	     val <= ak7375_dev->focus->val;
