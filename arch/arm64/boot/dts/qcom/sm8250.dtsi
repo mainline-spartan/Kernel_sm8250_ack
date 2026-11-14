@@ -872,6 +872,13 @@
 			alignment = <0x0 0x400000>;
 			size = <0x0 0x800000>;
 		};
+
+		fastrpc_mem: fastrpc {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x80000000 0x0 0x78000000>;
+			alignment = <0x0 0x400000>;
+			reusable;
+		};
 	};
 
 	smem {
@@ -3131,6 +3138,7 @@
 					qcom,glink-channels = "fastrpcglink-apps-dsp";
 					label = "sdsp";
 					qcom,non-secure-domain;
+					memory-region = <&fastrpc_mem>;
 					#address-cells = <1>;
 					#size-cells = <0>;
 
@@ -3833,6 +3841,7 @@
 					qcom,glink-channels = "fastrpcglink-apps-dsp";
 					label = "cdsp";
 					qcom,non-secure-domain;
+					memory-region = <&fastrpc_mem>;
 					#address-cells = <1>;
 					#size-cells = <0>;
 
@@ -4231,6 +4240,7 @@
 				reg = <0 0x0a600000 0 0xcd00>;
 				interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH>;
 				iommus = <&apps_smmu 0x0 0x0>;
+				num-hc-interrupters = /bits/ 16 <3>;
 				snps,dis_u2_susphy_quirk;
 				snps,dis_enblslpm_quirk;
 				snps,dis-u1-entry-quirk;
@@ -5149,6 +5159,20 @@
 			gpio-ranges = <&tlmm 0 0 181>;
 			wakeup-parent = <&pdc>;
 
+			ap2mdm_active: ap2mdm-default-state {
+				pins = "gpio56", "gpio57";
+				function = "gpio";
+				drive-strength = <16>;
+				bias-disable;
+			};
+
+			ap2mdm_sleep: ap2mdm-sleep-state {
+				pins = "gpio56", "gpio57";
+				function = "gpio";
+				drive-strength = <8>;
+				bias-disable;
+			};
+
 			cam2_default: cam2-default-state {
 				rst-pins {
 					pins = "gpio78";
@@ -5180,6 +5204,20 @@
 					drive-strength = <2>;
 					bias-disable;
 				};
+			};
+
+			cam_mclk0_default: cam-mclk0-default-state {
+				pins = "gpio94";
+				function = "cam_mclk";
+				drive-strength = <4>;
+				bias-disable;
+			};
+
+			cam_mclk1_default: cam-mclk1-default-state {
+				pins = "gpio95";
+				function = "cam_mclk";
+				drive-strength = <4>;
+				bias-disable;
 			};
 
 			cam_mclk3_default: cam-mclk3-default-state {
@@ -5267,6 +5305,20 @@
 					bias-pull-down;
 					drive-strength = <2>; /* 2 mA */
 				};
+			};
+
+			mdm2ap_active: mdm2ap-default-state {
+				pins = "gpio1", "gpio3";
+				function = "gpio";
+				drive-strength = <8>;
+				bias-disable;
+			};
+
+			mdm2ap_sleep: mdm2ap-sleep-state {
+				pins = "gpio1", "gpio3";
+				function = "gpio";
+				drive-strength = <8>;
+				bias-disable;
 			};
 
 			pri_mi2s_active: pri-mi2s-active-state {
@@ -6070,6 +6122,13 @@
 						q6afecc: clock-controller {
 							compatible = "qcom,q6afe-clocks";
 							#clock-cells = <2>;
+						};
+
+						q6usbdai: usbd {
+							compatible = "qcom,q6usb";
+							iommus = <&apps_smmu 0x180f 0x0>;
+							#sound-dai-cells = <1>;
+							qcom,usb-audio-intr-idx = /bits/ 16 <2>;
 						};
 					};
 
