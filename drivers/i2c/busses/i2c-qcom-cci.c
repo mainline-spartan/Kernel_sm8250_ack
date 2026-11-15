@@ -418,27 +418,40 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	return cci_run_queue(cci, master, queue);
 }
 
+/* How often a transfer is run when it times out */
+#define CCI_XFER_TRIES	3
+
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
 	struct cci_master *cci_master = i2c_get_adapdata(adap);
 	struct cci *cci = cci_master->cci;
-	int i, ret;
+	int i, ret, try;
 
 	ret = pm_runtime_get_sync(cci->dev);
 	if (ret < 0)
 		goto err;
 
-	for (i = 0; i < num; i++) {
-		if (msgs[i].flags & I2C_M_RD)
-			ret = cci_i2c_read(cci, cci_master->master,
-					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len);
-		else
-			ret = cci_i2c_write(cci, cci_master->master,
-					    msgs[i].addr, msgs[i].buf,
-					    msgs[i].len);
+	/*
+	 * Now and then a transfer times out although the device is there,
+	 * seen with the first transfer on a master at boot. A timeout resets
+	 * the controller, so run the whole transfer again a few times.
+	 */
+	for (try = 0; try < CCI_XFER_TRIES; try++) {
+		for (i = 0; i < num; i++) {
+			if (msgs[i].flags & I2C_M_RD)
+				ret = cci_i2c_read(cci, cci_master->master,
+						   msgs[i].addr, msgs[i].buf,
+						   msgs[i].len);
+			else
+				ret = cci_i2c_write(cci, cci_master->master,
+						    msgs[i].addr, msgs[i].buf,
+						    msgs[i].len);
 
-		if (ret < 0)
+			if (ret < 0)
+				break;
+		}
+
+		if (ret != -ETIMEDOUT)
 			break;
 	}
 
