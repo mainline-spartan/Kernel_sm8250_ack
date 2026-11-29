@@ -27,6 +27,7 @@
 #include <linux/pci-pwrctrl.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/platform_device.h>
 #include <linux/phy/pcie.h>
 #include <linux/phy/phy.h>
@@ -308,11 +309,83 @@ struct qcom_pcie {
 	struct gpio_desc *reset;
 	int global_irq;
 	bool use_pm_opp;
+	int wake_irq;
+	bool wake_armed;
+	bool wake_link_up;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
 static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 				  struct pci_dev *pdev);
+
+/*
+ * WAKE# of the endpoint. With the link off for system suspend an endpoint
+ * cannot send a PME message; it pulls WAKE# low instead. Take that as a
+ * wakeup event, the resume brings the link and the endpoint back.
+ */
+static irqreturn_t qcom_pcie_wake_irq(int irq, void *data)
+{
+	struct qcom_pcie *pcie = data;
+
+	pm_wakeup_event(pcie->pci->dev, 2000);
+
+	return IRQ_HANDLED;
+}
+
+static void qcom_pcie_setup_wake(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	struct gpio_desc *wake;
+	int irq, ret;
+
+	wake = devm_gpiod_get_optional(dev, "wake", GPIOD_IN);
+	if (IS_ERR_OR_NULL(wake))
+		return;
+
+	irq = gpiod_to_irq(wake);
+	if (irq < 0)
+		return;
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, qcom_pcie_wake_irq,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"pcie-wake", pcie);
+	if (ret) {
+		dev_warn(dev, "Failed to request the WAKE# interrupt: %d\n", ret);
+		return;
+	}
+
+	device_init_wakeup(dev, true);
+	pcie->wake_irq = irq;
+}
+
+static int qcom_pcie_wakeup_endpoint(struct pci_dev *pdev, void *data)
+{
+	bool *wakeup = data;
+
+	/*
+	 * An endpoint that keeps its power over system sleep, such as a Wi-Fi
+	 * chip in Wake-on-WLAN with D3cold turned off, keeps its link and wakes
+	 * the system with a PME message. It moves WAKE# while it enters D3hot,
+	 * which would end the suspend at once, so WAKE# is not for it.
+	 */
+	if (!pci_is_bridge(pdev) && device_may_wakeup(&pdev->dev) &&
+	    !pdev->no_d3cold && pdev->d3cold_allowed)
+		*wakeup = true;
+
+	return 0;
+}
+
+/* An endpoint that wakes the system and keeps its power and link */
+static int qcom_pcie_wakeup_link_up(struct pci_dev *pdev, void *data)
+{
+	bool *found = data;
+
+	if (!pci_is_bridge(pdev) && device_may_wakeup(&pdev->dev) &&
+	    (pdev->no_d3cold || !pdev->d3cold_allowed))
+		*found = true;
+
+	return 0;
+}
 
 static void __qcom_pcie_perst_assert(struct qcom_pcie *pcie, bool assert)
 {
@@ -2282,6 +2355,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pcie);
 
+	qcom_pcie_setup_wake(pcie);
+
 	ret = dw_pcie_host_init(pp);
 	if (ret) {
 		dev_err_probe(dev, ret, "cannot initialize host\n");
@@ -2337,6 +2412,37 @@ err_pm_runtime_put:
 	return ret;
 }
 
+/*
+ * Some endpoints move WAKE# when their link goes down or comes up. Listen to
+ * it only for an endpoint that is meant to wake the system.
+ */
+static int qcom_pcie_suspend(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	bool wakeup = false;
+
+	if (!pcie || pcie->wake_irq <= 0)
+		return 0;
+
+	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_wakeup_endpoint, &wakeup);
+	if (wakeup && !enable_irq_wake(pcie->wake_irq))
+		pcie->wake_armed = true;
+
+	return 0;
+}
+
+static int qcom_pcie_resume(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->wake_armed) {
+		disable_irq_wake(pcie->wake_irq);
+		pcie->wake_armed = false;
+	}
+
+	return 0;
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2345,6 +2451,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	pcie->wake_link_up = false;
+	pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_wakeup_link_up,
+		     &pcie->wake_link_up);
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
@@ -2361,6 +2471,14 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+	} else if (pcie->wake_link_up) {
+		/*
+		 * An endpoint that wakes the system with its link up, such as a
+		 * Wi-Fi chip in Wake-on-WLAN, keeps working from host memory while
+		 * the system sleeps: the QCA6390 firmware pages code in from it.
+		 * Leave the interconnect votes and the OPP as they are; with the
+		 * minimum bandwidth the firmware page-faults and wakes the system.
+		 */
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
@@ -2507,6 +2625,7 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend, qcom_pcie_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 

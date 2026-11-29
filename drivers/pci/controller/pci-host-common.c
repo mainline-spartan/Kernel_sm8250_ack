@@ -274,7 +274,21 @@ static int __pci_host_common_d3cold_possible(struct pci_dev *pdev,
 	if (!pdev->dev.driver && !pci_is_enabled(pdev))
 		return 0;
 
+	/*
+	 * Only endpoints determine D3cold eligibility. Bridges that cannot
+	 * enter D3hot stay in D0 and would otherwise prevent D3cold entry.
+	 */
+	if (pci_is_bridge(pdev))
+		return 0;
+
 	if (pdev->current_state != PCI_D3hot)
+		goto exit;
+
+	/*
+	 * A device that must retain power across system sleep, such as a
+	 * Wi-Fi adapter configured for Wake-on-WLAN, has D3cold disabled.
+	 */
+	if (pdev->no_d3cold || !pdev->d3cold_allowed)
 		goto exit;
 
 	if (device_may_wakeup(&pdev->dev)) {

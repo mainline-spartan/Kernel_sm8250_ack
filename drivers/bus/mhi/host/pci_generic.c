@@ -1538,6 +1538,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!pdev->is_virtfn)
 		mhi_pdev->reset_on_remove = info->reset_on_remove;
 
+	/*
+	 * Cellular modems must wake the host for incoming events. Enable
+	 * wakeup so PME is armed during suspend and the host bridge listens
+	 * to WAKE# while the link is powered off.
+	 */
+	if (info == &mhi_qcom_sdx55_flashless_info)
+		device_set_wakeup_enable(&pdev->dev, true);
+
 	if (info->edl_trigger)
 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
 
