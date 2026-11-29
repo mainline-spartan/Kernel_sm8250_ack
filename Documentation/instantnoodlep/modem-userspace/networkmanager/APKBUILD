@@ -4,7 +4,7 @@ maintainer="Achill Gilgenast <achill@achill.org>"
 pkgname=networkmanager
 _pkgver=1.58.0
 pkgver=9999$_pkgver
-pkgrel=3
+pkgrel=4
 pkgdesc="Network Management daemon"
 url="https://wiki.gnome.org/Projects/NetworkManager"
 # armhf: pmb#2618
@@ -83,6 +83,7 @@ source="$pkgname-$_pkgver.tar.gz::https://github.com/NetworkManager/NetworkManag
 	$pkgname.rules
 	2469.patch
 	0002-manager-preserve-modem-connections-during-suspend.patch
+	0003-manager-preserve-wifi-wowlan-connections-during-suspend.patch
 	"
 builddir="$srcdir/NetworkManager-$_pkgver"
 
@@ -249,4 +250,5 @@ sha512sums="
 9820ed2ead0af689644842de57657bb10330a1eaff0e85b21ae9913f55e399e47d8b41b0a12956f30de80272b4424c6e55f33acbc88e156879003a260bf576f6  networkmanager.rules
 cea8057ffec270eb25a37f00c142c76f69da062a8ab5fb40691ed14f85056c0d0b4a45adf900ddac25b518cb7e2a60c5c990c5860d9a8743d02713eee6facf28  2469.patch
 e8c29687b1b47f68bd2f913f3ee2751624cec56ffe6fd1e4e879bb66e28d01ac3cc56afc37dcc3ddb9c59924e969702396cf3709d0aa2395bca7395327c60648  0002-manager-preserve-modem-connections-during-suspend.patch
+becf451431b994ce05023880b0bcde8807709ccd01438b72f64cc281254029813f1ca6011778c310b286ec59f2ac695026038bf65dea3e555140be61aa8c55f9  0003-manager-preserve-wifi-wowlan-connections-during-suspend.patch
 "

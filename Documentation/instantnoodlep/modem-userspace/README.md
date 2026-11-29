@@ -66,14 +66,18 @@ instead of `eudev`. The result is a locally signed package, installed with
 
 ## Patched NetworkManager (Sleep Preservation)
 
-[networkmanager/](networkmanager/) contains the APKBUILD and clean-room patch
-`0002-manager-preserve-modem-connections-during-suspend.patch` for `networkmanager-99991.58.0-r3`.
-During system sleep, NetworkManager by default tears down active connections. The patch
-leaves modem devices (`NM_DEVICE_TYPE_MODEM`) connected across system suspend,
+[networkmanager/](networkmanager/) contains the APKBUILD and clean-room patches
+`0002-manager-preserve-modem-connections-during-suspend.patch` and
+`0003-manager-preserve-wifi-wowlan-connections-during-suspend.patch` for `networkmanager-99991.58.0-r4`.
+During system sleep, NetworkManager by default tears down active connections.
+Patch 0002 leaves modem devices (`NM_DEVICE_TYPE_MODEM`) connected across system suspend,
 preserving the active cellular bearer and IP configuration so incoming traffic can wake
 the system.
+Patch 0003 extends sleep preservation to Wi-Fi devices configured for Wake-on-WLAN
+(`device_is_wake_on_lan`), preventing the post-resume teardown and re-association so the
+connection that woke the device is maintained without changing MAC addresses.
 
-Built package SHA-256: `1acf3dee5e402d8098e26682a3fa70e3bb20bca95f744b588a829c10a76c8429`.
+Built package (`networkmanager-99991.58.0-r4.apk`) SHA-256: `000ab77ebaa0dd27e6ce661337ed33374e51129abb2725f7bb4973a396c4c41d`.
 Evaluating this change live requires system suspend (`s2idle`), which requires owner authorization.
 
 ## SDX55 GNSS (QMI LOC via QRTR)
