@@ -3,7 +3,7 @@
 maintainer="Achill Gilgenast <achill@achill.org>"
 pkgname=modemmanager
 pkgver=1.25.95_git20261005
-pkgrel=7
+pkgrel=8
 _commit=7f0bf17ab518cd78925cf7e53cc0d5c42f88b41a
 pkgdesc="ModemManager library"
 url="https://www.freedesktop.org/wiki/Software/ModemManager"
@@ -52,6 +52,7 @@ source="https://gitlab.freedesktop.org/mobile-broadband/ModemManager/-/archive/$
 	0004-bearer-qmi-multiplex-by-default-on-mhi_net-over-QRTR.patch
 	0005-iface-modem-simple-disconnect-only-its-own-bearers.patch
 	0006-bearer-qmi-do-not-ask-for-WDS-event-reports.patch
+	0007-broadband-modem-qmi-reset-only-net-subsystem-ports.patch
 	"
 #builddir="$srcdir"/ModemManager-$pkgver
 builddir="$srcdir"/ModemManager-$_commit
@@ -113,4 +114,5 @@ f06e9b89acab5b61c5965658d62551b0f168066384674f7c4dd56feb6f811c82c640470e634e32d8
 d8e4cef78daaa2a6dbd3b13e66adc61674f3ec45f0c1a6145e789d953ab3ad21d51ea7566f637fc9565588b19c974b1114d905d7ea31ec8b4292e73e567dd6f4  0004-bearer-qmi-multiplex-by-default-on-mhi_net-over-QRTR.patch
 a6c3f2bc24d1e178246e037be272ea310f4c0613d3a7d5f908d81e77c10af83c67935e2a1758cbdb56c00b1dd2ffe360e4b45f528be7e441963f842999b66a1f  0005-iface-modem-simple-disconnect-only-its-own-bearers.patch
 b34c7278582c4ecd557f98a40a27e0a77bcb69f476711d1e4a9d54dcc7e5782cba63a3251daa236dda27619846809336727ab940697ccbc2ccd40e53b10d28fa  0006-bearer-qmi-do-not-ask-for-WDS-event-reports.patch
+c9b6db2db9066e72a6b247bb3d867c167c291706077dac5cf3fe6f7ba6508ec975ea01de6354ec1313063de202ff4c79e7718e3643f308d0b1193c4c96706997  0007-broadband-modem-qmi-reset-only-net-subsystem-ports.patch
 "

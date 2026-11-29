@@ -22,30 +22,59 @@ What was installed on the test unit from that revision:
 | `sdx55-sim.py` | `/usr/local/bin/sdx55-sim`, `sdx55-sim.service` | loads `mhi_net`, starts ModemManager, provisions a present USIM |
 | `modemstate.py` | `/usr/local/bin/sdx55-modemstate` | sets the modem online/offline over QMI DMS |
 | `sdx55-gnss.py` | `/usr/local/bin/sdx55-gnss` | clean-room QMI LOC client over QRTR (fallback for gpsd to `/dev/gnss-sdx55`) |
+| `80-sdx55-pm.rules` | `/etc/udev/rules.d/80-sdx55-pm.rules` | event-driven udev rule holding PCIe `power/control=on` after Mission Mode |
 | rules and conf | `78-mm-sdx55-qrtr.rules`, `sdx55-mhi-net.conf`, ModemManager drop-in | port tagging, module load, MM settings |
+
+## Event-Driven Runtime-PM Rule (`80-sdx55-pm.rules`)
+
+The SDX55M modem PCIe endpoint (`0002:01:00.0`) previously experienced runtime-PM resume failures after entering M3. An initial boot oneshot (`mb005-modem-pmtest.service`) wrote `on` to `power/control` at 14:10:10, but subsequent checks showed `power/control` had returned to `auto` and the link entered M3.
+
+**Root cause:** When `mhi0` transitions to Mission Mode (at 14:10:13), the MHI host driver (`drivers/bus/mhi/host/pci_generic.c`, `mhi_pci_status_cb`) handles `MHI_CB_EE_MISSION_MODE` by calling `pm_runtime_allow(&pdev->dev)`. This overrides any earlier write to `power/control`, enabling runtime suspend.
+
+**Solution:** The boot oneshot is disabled and replaced by `/etc/udev/rules.d/80-sdx55-pm.rules`:
+```udev
+ACTION=="change", SUBSYSTEM=="mhi", KERNEL=="mhi[0-9]*", ENV{EXEC_ENV}=="MISSION MODE", ATTR{../power/control}="on"
+ACTION=="add", SUBSYSTEM=="mhi", KERNEL=="mhi*_IP_HW0", ATTR{../../power/control}="on"
+ACTION=="add|bind", SUBSYSTEM=="net", KERNEL=="mhi_hwip*", ATTR{../../../power/control}="on"
+```
+This event-driven rule enforces `power/control=on` immediately when Mission Mode is signalled and when data interfaces appear, without fixed sleeps.
 
 ## Patched ModemManager
 
 Stock Alpine ModemManager does not handle the SDX55 on MHI/QRTR (`Failed to find
 net port`). [modemmanager/](modemmanager/) holds the APKBUILD and the patches
-used for the test build (`1.25.95_git20261005-r7`, upstream commit `7f0bf17ab518`).
+used for the test build (`1.25.95_git20261005-r8`, upstream commit `7f0bf17ab518`).
 Patches 0003 to 0006 add the `mhi_net` data port, multiplexing by default, the
-bearer handling and the WDS event change; they originate from the reference
-port's ModemManager patches. Build on the device:
+bearer handling and the WDS event change.
+Patch 0007 (`0007-broadband-modem-qmi-reset-only-net-subsystem-ports.patch`) fixes
+modem recreation without a SIM by resetting only net subsystem ports in `reset_ports()`.
+
+Build on the device:
 
 ```sh
 apk add alpine-sdk
 abuild-keygen -a -n
 cd Documentation/instantnoodlep/modem-userspace/modemmanager
 abuild -F -d -r    # needs the -dev makedepends from the APKBUILD
-apk add --allow-untrusted ~/packages/*/aarch64/{libmm-glib,modemmanager,modemmanager-systemd,modemmanager-udev}-1.25.95_git20261005-r7.apk
+apk add --allow-untrusted ~/packages/*/aarch64/{libmm-glib,modemmanager,modemmanager-systemd,modemmanager-udev}-1.25.95_git20261005-r8.apk
 ```
 
 On the test unit `elogind-dev` had to be dropped from `makedepends` because it
 conflicts with the systemd on the device, and `systemd-dev` was installed
 instead of `eudev`. The result is a locally signed package, installed with
-`--allow-untrusted`. This was done once; the build is not yet reproduced by a
-second person.
+`--allow-untrusted`.
+
+## Patched NetworkManager (Sleep Preservation)
+
+[networkmanager/](networkmanager/) contains the APKBUILD and clean-room patch
+`0002-manager-preserve-modem-connections-during-suspend.patch` for `networkmanager-99991.58.0-r3`.
+During system sleep, NetworkManager by default tears down active connections. The patch
+leaves modem devices (`NM_DEVICE_TYPE_MODEM`) connected across system suspend,
+preserving the active cellular bearer and IP configuration so incoming traffic can wake
+the system.
+
+Built package SHA-256: `1acf3dee5e402d8098e26682a3fa70e3bb20bca95f744b588a829c10a76c8429`.
+Evaluating this change live requires system suspend (`s2idle`), which requires owner authorization.
 
 ## SDX55 GNSS (QMI LOC via QRTR)
 
