@@ -74,6 +74,44 @@ Same unit (OnePlus 8 Pro IN2023, `instantnoodlep`), commit [a9a912406fd2](https:
 
 Detailed SSC sensor setup and architecture are documented in [sensors.md](sensors.md).
 
+## PM8150B charging: baseline measurements and driver adaptation (2026-11-29, Issue #14)
+
+Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-ga9a912406fd2`, date 2026-11-29T15:50:58+01:00.
+
+### 1. Baseline measurements (read-only)
+- **Battery fuel gauge (`bq27411-0`):** `status=Full`, `capacity=100%`, `voltage_now=4444000` µV (4.444 V), `current_now=0` µA, `temp=306` (30.6 °C), `charge_full=4410000` µAh.
+- **Charger (`pm8150b-charger`):** `status=Full`, `online=1`, `usb_type=Unknown [SDP] DCP CDP`, `voltage_now=0` µV, `current_now=0` µA, `current_max=1000000` µA (ramped from 950000 µA by AICL), `input_current_limit=1000000` µA.
+- **Type-C TCPM source (`tcpm-source-psy-c440000.spmi:pmic@2:typec@1500`):** `online=1`, `usb_type=C [PD] PD_PPS PD_SPR_AVS PD_PPS_SPR_AVS`, `voltage_now=5000000` µV (5.0 V), `current_max=3000000` µA.
+- **Hardware SPMI registers (PM8150B charger at 0x1000, typec at 0x1500 via `/sys/kernel/debug/regmap/0-02/registers`):**
+  - `10c0: 04` (`CHGR_ENG_CHARGING_CFG`): bit 3 `CHGR_ITERM_USE_ANALOG_BIT` was 0, confirming ADC fuel-gauge termination was active in default configuration.
+  - `1063: 02` (`TCCC_CHARGE_CURRENT_TERMINATION_CFG`): termination current set to 100 mA default.
+  - `150b: ab` (`TYPE_C_MISC_STATUS`): bit 6 `TYPEC_SNK_SRC_MODE_BIT` was 0 (sink mode confirmed).
+  - `1310: 10` (`USBIN_BASE_RT_STS`): bit 4 `USBIN_PLUGIN_RT_STS_BIT` was 1 (VBUS present).
+
+### 2. Implementation details and prerequisite analysis
+- **USB-A fallback detection without Type-C attach:**
+  When connecting over USB-A to USB-C legacy cables, TCPM never reports an attach (`online == 0`) because the cable pulls up both CC lines (presenting as debug accessory). Without fallback handling, the charger stays unconfigured or at 500 mA. Added TCPM power supply tracking via `external_power_changed` callback linked to `power-supplies = <&pm8150b_typec>;`. When VBUS is present (`USBIN_PLUGIN_RT_STS_BIT` set and sink mode confirmed in `TYPE_C_MISC_STATUS`) but TCPM is offline, debounces for 2 seconds (`TCPM_OFFLINE_POLLS = 2`) before falling back to legacy BC1.2 APSD (Automatic Power Source Detection) on D+/D-. Configures input current limit to 1500 mA for DCP/CDP and 500 mA for SDP. In case of errors while VBUS is present, maintains 500 mA (`SDP_CURRENT_UA`) instead of suspending charging to avoid brownouts.
+- **Analog Charge Termination:**
+  Default PM8150B charge termination uses the internal PMIC FG Gen4 ADC fuel gauge comparator. Because SM8250 / OnePlus 8 Pro uses an external TI `bq27411` fuel gauge instead of FG Gen4, the internal comparator reads zero current and immediately trips charge termination as soon as constant-voltage charging starts. Enabled `CHGR_ITERM_USE_ANALOG_BIT` (bit 3) on `CHGR_ENG_CHARGING_CFG` (0xc0) to force charge termination on the PM8150B's internal analog current-sense comparator. Configured `TCCC_CHARGE_CURRENT_TERMINATION_CFG` (0x63) from `charge-term-current-microamp` (200 mA default).
+- **Float voltage correction:**
+  Corrected float voltage calculation to 3.6 V base with 10 mV steps matching hardware specifications (`(vmax - 3600000) / 10000`).
+- **Telemetry and power supply properties:**
+  Updated `smb5_get_iio_chan()` to read current whenever USB is online, applying 5x multiplier for 0.2 V/A sense resistor. Exposed `POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT` and handled `POWER_SUPPLY_HEALTH_OVERVOLTAGE`.
+- **DTS additions:**
+  Added `usbin-src-change` interrupt (`<0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>`) in `pm8150b.dtsi`. Added `power-supplies = <&pm8150b_typec>;` and battery `constant-charge-current-max-microamp = <2000000>;` in `sm8250-oneplus-instantnoodlep.dts`.
+- **Attribution:** Clean-room implementation of behavior described by Timo (@darknagel) in `oneplus-instantnoodlep-nura-unofficial` (commits `922e42ec3750` and `6d79c5a98a81`).
+
+### 3. Staged artifact and recovery path
+- **Kernel version:** `7.2.0-g0b8494b9d8d1` (clean build from commits `985739ddb44e` and `0b8494b9d8d1`).
+- **Staging directory:** `/home/user/mb005-build/newboot-charging-0b8494b9d8d1/`
+  - `Image.gz`: 15,198,922 bytes, SHA-256 `12a3982a39761dd70b5991b5117681c4248c0cb91d3c2a1f3b749b38b9a1ea88`
+  - `sm8250-oneplus-instantnoodlep.dtb`: 144,464 bytes, SHA-256 `c1326a8902ac280d8c780091994b853d6e63865cd5a5c0521e91b50a9c995d7b`
+  - `initramfs-deferred-mhi.zst`: 28,151,044 bytes, SHA-256 `5b3355a847bdcb4c6485211022842d8d929fb5ace45bf63b734e64cf5db35651`
+  - `boot-candidate.img`: 43,503,616 bytes, SHA-256 `6c0d3442fd67eaaf7451540ce0202c60c57f5dff2a4efba6bfee8514b81c39c0`
+  - Modules installed: `modinstall/lib/modules/7.2.0-g0b8494b9d8d1/`
+- **Recovery path:**
+  Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`) containing verified kernel `7.2.0`. A backup of `boot_b` is present at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`. Live flashing and reboot require owner authorization.
+
 ## Known open issues
 
 - GPU devfreq thermal cooling was disabled in the kernel config; a source fix (`CONFIG_DEVFREQ_THERMAL=y`) was merged in `8cd047b96e1e` on 2026-11-21 and [#1](https://github.com/omnipha/linux-qualcomm-sm8250/issues/1) is closed; on-device verification still requires flashing the new kernel.
@@ -81,6 +119,7 @@ Detailed SSC sensor setup and architecture are documented in [sensors.md](sensor
 - The RTC cannot store time on this kernel; `hwclock --systohc` fails with `ENODEV`. A source fix (PM8150 SDAM2 offset cell, `CONFIG_NVMEM_SPMI_SDAM=y`) was merged in `7e5c7b1ce280` on 2026-11-20 and [#3](https://github.com/omnipha/linux-qualcomm-sm8250/issues/3) is closed; on-device verification still requires flashing the new DTB.
 - The SDX55M modem reaches Mission Mode and registers on the home network on this unit with `1a8787818fe1` plus a matched firmware set (see above). IPv4 mobile data works on this unit with `6c71d80b5a83` (see above). [#4](https://github.com/omnipha/linux-qualcomm-sm8250/issues/4) is closed: Mission Mode, WWAN ports, registration and IPv4 data are measured on this unit; the resume failure above is documented, any new modem problem gets a new issue. GNSS is tracked in [#11](https://github.com/omnipha/linux-qualcomm-sm8250/issues/11) (userspace QMI LOC client `sdx55-gnss.py` verified with NMEA and gpsd indoors; outdoor fix and suspend/resume remain open).
 - SSC sensors (accelerometer, gyroscope, light, proximity, magnetometer/compass) are verified live on this unit with commits `a6e6be3303c6`, `2620e8e643a6`, and `a9a912406fd2` ([#6](https://github.com/omnipha/linux-qualcomm-sm8250/issues/6)).
+- PM8150B charging USB-A detection fallback and analog current-sense charge termination are implemented in commits `985739ddb44e` and `0b8494b9d8d1` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate `boot-candidate.img` (SHA-256 `6c0d3442fd67eaaf7451540ce0202c60c57f5dff2a4efba6bfee8514b81c39c0`) staged under `/home/user/mb005-build/newboot-charging-0b8494b9d8d1/`; on-device verification requires owner authorization to flash and reboot.
 
 ## Not verified
 
