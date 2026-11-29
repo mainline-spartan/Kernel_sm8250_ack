@@ -112,6 +112,52 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - **Recovery path:**
   Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`) containing verified kernel `7.2.0`. A backup of `boot_b` is present at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`. Live flashing and reboot require owner authorization.
 
+## QCA6390 (ath11k) Wake-on-WLAN and PCIe/MHI sleep stability (2026-11-29, Issue #13)
+
+Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-ga9a912406fd2`, date 2026-11-29T16:15:22+01:00.
+
+### 1. Baseline measurements (read-only)
+- **PCIe endpoint (`0000:01:00.0`, QCA6390):**
+  Driver `ath11k_pci`, capabilities include `Power Management version 3`, `Flags: PME(D0+,D1-,D2-,D3hot+,D3cold+)`.
+  Because the device advertises D3cold PME capability, the host PCI core and PCIe controller shut down the link and assert `PERST#` on system suspend (`s2idle`), which resets the QCA6390 and destroys MHI rings on resume.
+- **Wi-Fi interface (`wlan0`):**
+  Connected to SSID `MINDSTORMS`, channel 124 (5620 MHz, 80 MHz width), signal -63 dBm.
+  `iw phy phy0 wowlan show` reports `WoWLAN is disabled.`
+- **System sleep state:**
+  `/sys/power/mem_sleep` reports `[s2idle]`.
+
+### 2. Implementation details and prerequisite analysis
+- **Prerequisite discovery:**
+  - Reference patch 0233 (`PCI: qcom: Keep link up for WoW`) failed to apply because it depended on prerequisite 0173 (`0173-PCI-qcom-Wake-the-system-on-WAKE.patch`), which introduced `qcom_pcie_setup_wake()`, `qcom_pcie_wakeup_endpoint()`, and system sleep PM ops, as well as 0171 (`0171-PCI-host-common-Let-only-the-endpoints-decide-about-.patch`) to skip bridges in `__pci_host_common_d3cold_possible()`.
+  - Reference patch 0236 (`wifi: ath11k: Stay in D0 with bus mastering in WoW`) failed in isolation because it relied on `wow_no_d3cold` introduced by 0234.
+  - Reference patch 0240 (`PCI: qcom: Preserve interconnect bandwidth during WoW`) depended on 0173 and 0233 infrastructure in `pcie-qcom.c` to add `wake_link_up` and keep OPP / interconnect bandwidth votes active.
+- **PCIe and MHI host driver adaptations:**
+  - `drivers/pci/controller/pci-host-common.c`: Ignore bridges in `__pci_host_common_d3cold_possible()` and suppress D3cold when `pdev->no_d3cold || !pdev->d3cold_allowed`.
+  - `drivers/bus/mhi/host/pci_generic.c`: Set `device_set_wakeup_enable(&pdev->dev, true)` for flashless SDX55 modem so PME is armed during suspend.
+  - `drivers/pci/controller/dwc/pcie-qcom.c`: Request WAKE# GPIO interrupt (`IRQF_TRIGGER_FALLING | IRQF_ONESHOT`) in `qcom_pcie_setup_wake()`, arm wake IRQ in system suspend only for endpoints entering D3hot/cold, and retain OPP / interconnect votes when `wake_link_up` is true (endpoints keeping power and link up, avoiding firmware page faults).
+- **ath11k WoWLAN driver adaptations:**
+  - `drivers/net/wireless/ath/ath11k/pci.c`: Suppress D3cold during WoWLAN suspend via `pci_d3cold_disable(pdev)` and preserve D0 state with `pci_save_state(pdev)`; restore with `pci_d3cold_enable()` on resume. Configure dedicated WAKE MSI interrupt handler (`ath11k_pci_wake_irq()`) with `IRQF_NO_SUSPEND`.
+  - `drivers/net/wireless/ath/ath11k/qmi.c`: Populate `req.wake_msi` and `req.wake_msi_valid` in `ath11k_qmi_host_cap_send()` to advertise the wake MSI to firmware.
+  - `drivers/net/wireless/ath/ath11k/wmi.c`: Set `WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP` and `WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW` in `ath11k_wmi_wow_enable()`. Implement `ath11k_wmi_wow_set_action_wake_up()` to send `WMI_TAG_WOW_SET_ACTION_WAKE_UP_CMD`.
+  - `drivers/net/wireless/ath/ath11k/wow.c`: Bypass `ath11k_hif_suspend()` / `resume()` to keep MHI out of M3, preventing `WOW_REASON_PAGE_FAULT` when firmware pages code from host memory. Filter action frame wakeups to category 8 (SA Query, `BIT(8)`) for STA vdevs to eliminate spurious wakeups.
+- **Userspace packaging:**
+  - Added `0003-manager-preserve-wifi-wowlan-connections-during-suspend.patch` to NetworkManager to prevent taking down Wi-Fi connections with WoWLAN enabled during suspend. Bumped package to `networkmanager-99991.58.0-r4`.
+- **Attribution:** Clean-room implementation of behavior described by Timo (@darknagel) in `oneplus-instantnoodlep-nura-unofficial` (commits `71dc32fcbfdb`, `94e25a7b9bf1`, and `f7f707b8602f`).
+
+### 3. Staged artifact and recovery path
+- **Kernel version:** `7.2.0-gb51fdca4b5a1` (clean build from commits `130c49287c25`, `11de916f1109`, and `b51fdca4b5a1`).
+- **Staging directory:** `/home/user/mb005-build/newboot-wowlan-b51fdca4b5a1/`
+  - `Image.gz`: 15,201,392 bytes, SHA-256 `ba2344d62605d86b8b0e563243474966d422f5514f6a830017fdd9c02a9b72ea`
+  - `sm8250-oneplus-instantnoodlep.dtb`: 144,464 bytes, SHA-256 `c1326a8902ac280d8c780091994b853d6e63865cd5a5c0521e91b50a9c995d7b`
+  - `initramfs-deferred-mhi.zst`: 28,153,364 bytes, SHA-256 `f9abe91664342528f87b84d75470e83d4cf475d6425e2b4d070af275e73dc032`
+  - `boot-candidate.img`: 43,511,808 bytes, SHA-256 `2471ba40082de8e9b2e6821817fd1f958aa67c1036a2af603da0a20d56d1bec0`
+  - Modules installed: `modinstall/lib/modules/7.2.0-gb51fdca4b5a1/`
+  - NetworkManager package: `/home/user/mb005-build/nm-build/temp/networkmanager/networkmanager-99991.58.0-r4.apk`, SHA-256 `000ab77ebaa0dd27e6ce661337ed33374e51129abb2725f7bb4973a396c4c41d`
+- **Recovery path:**
+  Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`) containing verified kernel `7.2.0`. A backup of `boot_b` is present at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`.
+- **Blocked verification:**
+  Live on-device testing (flashing candidate to `boot_b`, triggering `s2idle` system suspend, and verifying wake-on-WLAN via magic packet from an AP/peer) requires owner authorization to flash, reboot, and suspend.
+
 ## Known open issues
 
 - GPU devfreq thermal cooling was disabled in the kernel config; a source fix (`CONFIG_DEVFREQ_THERMAL=y`) was merged in `8cd047b96e1e` on 2026-11-21 and [#1](https://github.com/omnipha/linux-qualcomm-sm8250/issues/1) is closed; on-device verification still requires flashing the new kernel.
@@ -120,6 +166,7 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - The SDX55M modem reaches Mission Mode and registers on the home network on this unit with `1a8787818fe1` plus a matched firmware set (see above). IPv4 mobile data works on this unit with `6c71d80b5a83` (see above). [#4](https://github.com/omnipha/linux-qualcomm-sm8250/issues/4) is closed: Mission Mode, WWAN ports, registration and IPv4 data are measured on this unit; the resume failure above is documented, any new modem problem gets a new issue. GNSS is tracked in [#11](https://github.com/omnipha/linux-qualcomm-sm8250/issues/11) (userspace QMI LOC client `sdx55-gnss.py` verified with NMEA and gpsd indoors; outdoor fix and suspend/resume remain open).
 - SSC sensors (accelerometer, gyroscope, light, proximity, magnetometer/compass) are verified live on this unit with commits `a6e6be3303c6`, `2620e8e643a6`, and `a9a912406fd2` ([#6](https://github.com/omnipha/linux-qualcomm-sm8250/issues/6)).
 - PM8150B charging USB-A detection fallback and analog current-sense charge termination are implemented in commits `985739ddb44e` and `0b8494b9d8d1` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate `boot-candidate.img` (SHA-256 `6c0d3442fd67eaaf7451540ce0202c60c57f5dff2a4efba6bfee8514b81c39c0`) staged under `/home/user/mb005-build/newboot-charging-0b8494b9d8d1/`; on-device verification requires owner authorization to flash and reboot.
+- QCA6390 (ath11k) Wake-on-WLAN without PCIe/MHI crash across system sleep is implemented in commits `130c49287c25` and `11de916f1109` ([#13](https://github.com/omnipha/linux-qualcomm-sm8250/issues/13)), with NetworkManager package `networkmanager-99991.58.0-r4`. Boot candidate `boot-candidate.img` (SHA-256 `2471ba40082de8e9b2e6821817fd1f958aa67c1036a2af603da0a20d56d1bec0`) staged under `/home/user/mb005-build/newboot-wowlan-b51fdca4b5a1/`; on-device suspend/resume and magic packet wake testing require owner authorization to flash, reboot, and suspend.
 
 ## Not verified
 
