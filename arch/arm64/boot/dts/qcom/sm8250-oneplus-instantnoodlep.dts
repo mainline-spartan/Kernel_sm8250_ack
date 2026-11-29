@@ -573,6 +573,7 @@
 		charge-full-design-microamp-hours = <4410000>;
 		energy-full-design-microwatt-hours = <17060000>;
 		voltage-max-design-microvolt = <4350000>;
+		constant-charge-current-max-microamp = <2000000>;
 	};
 
 	wcd938x: audio-codec {
@@ -1356,6 +1357,7 @@
 &pm8150b_charger {
 	status = "okay";
 	monitored-battery = <&battery>;
+	power-supplies = <&pm8150b_typec>;
 };
 
 &pm8150b_typec {
