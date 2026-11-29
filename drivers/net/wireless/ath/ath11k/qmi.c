@@ -1711,7 +1711,9 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
 {
 	struct qmi_wlanfw_host_cap_req_msg_v01 req;
 	struct qmi_wlanfw_host_cap_resp_msg_v01 resp;
+	u32 user_base_data, base_vector;
 	struct qmi_txn txn;
+	int num_vectors;
 	int ret = 0;
 
 	memset(&req, 0, sizeof(req));
@@ -1757,6 +1759,17 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
 		req.nm_modem |= PLATFORM_CAP_PCIE_GLOBAL_RESET;
 
 	req.nm_modem |= PLATFORM_CAP_PCIE_PME_D3COLD;
+
+	/*
+	 * The firmware wakes the host from WoW with an MSI of its own, the
+	 * one assigned to the WAKE user. Without it the firmware sees a
+	 * wake event but has no way to signal it.
+	 */
+	if (!ath11k_get_user_msi_vector(ab, "WAKE", &num_vectors,
+					&user_base_data, &base_vector)) {
+		req.wake_msi_valid = 1;
+		req.wake_msi = user_base_data;
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_QMI, "host cap request\n");
 

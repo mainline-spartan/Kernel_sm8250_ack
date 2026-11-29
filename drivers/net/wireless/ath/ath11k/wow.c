@@ -451,6 +451,23 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
 	}
 
+	/*
+	 * Without a filter the firmware wakes the host for every action frame,
+	 * Block Ack or BSS transition included, a few seconds into every
+	 * suspend. Let only SA Query (category 8) wake it, as the vendor driver
+	 * does for protected management frames.
+	 */
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA) {
+		u32 map[WMI_WOW_ACTION_CATEGORY_WORDS] = { BIT(8) };
+
+		ret = ath11k_wmi_wow_set_action_wake_up(ar, arvif->vdev_id,
+							WMI_WOW_ACTION_WAKEUP_OPERATION_SET,
+							map);
+		if (ret)
+			ath11k_warn(ar->ab, "failed to set action frame wakeups on vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+	}
+
 	for (i = 0; i < WOW_EVENT_MAX; i++) {
 		if (!test_bit(i, &wow_mask))
 			continue;
@@ -749,16 +766,12 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	ath11k_hif_irq_disable(ar->ab);
 	ath11k_hif_ce_irq_disable(ar->ab);
 
-	ret = ath11k_hif_suspend(ar->ab);
-	if (ret) {
-		ath11k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
-		goto wakeup;
-	}
-
+	/*
+	 * MHI stays out of M3, as with the vendor driver: in M3 the
+	 * firmware may not master the bus, cannot page code in from host
+	 * memory and wakes the host at once with WOW_REASON_PAGE_FAULT.
+	 */
 	goto exit;
-
-wakeup:
-	ath11k_wow_wakeup(ar->ab);
 
 cleanup:
 	ath11k_wow_cleanup(ar);
@@ -783,12 +796,6 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 	int ret;
 
 	mutex_lock(&ar->conf_mutex);
-
-	ret = ath11k_hif_resume(ar->ab);
-	if (ret) {
-		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
-		goto exit;
-	}
 
 	ath11k_hif_ce_irq_enable(ar->ab);
 	ath11k_hif_irq_enable(ar->ab);

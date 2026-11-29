@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/of.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
@@ -433,6 +434,37 @@ static void ath11k_pci_msi_enable(struct ath11k_pci *ab_pci)
 static void ath11k_pci_msi_disable(struct ath11k_pci *ab_pci)
 {
 	ath11k_pci_msi_config(ab_pci, false);
+}
+
+/* The firmware sends this MSI when a WoW event should wake the host */
+static irqreturn_t ath11k_pci_wake_irq(int irq, void *data)
+{
+	pm_system_wakeup();
+
+	return IRQ_HANDLED;
+}
+
+static void ath11k_pci_config_wake_irq(struct ath11k_base *ab)
+{
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+	u32 user_base_data, base_vector;
+	int num_vectors, irq, ret;
+
+	/* with a single MSI the vector is shared with everything else */
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags) ||
+	    ath11k_pcic_get_user_msi_assignment(ab, "WAKE", &num_vectors,
+						&user_base_data, &base_vector))
+		return;
+
+	irq = ath11k_pci_get_msi_irq(ab, base_vector);
+	ret = devm_request_irq(ab->dev, irq, ath11k_pci_wake_irq,
+			       IRQF_NO_SUSPEND, "ath11k_wake", ab);
+	if (ret) {
+		ath11k_warn(ab, "failed to request wake irq: %d\n", ret);
+		return;
+	}
+
+	ab_pci->wake_irq = irq;
 }
 
 static int ath11k_pci_alloc_msi(struct ath11k_pci *ab_pci)
@@ -1126,6 +1158,8 @@ unsupported_wcn6855_soc:
 		goto err_ce_free;
 	}
 
+	ath11k_pci_config_wake_irq(ab);
+
 	/* kernel may allocate a dummy vector before request_irq and
 	 * then allocate a real vector when request_irq is called.
 	 * So get msi_data here again to avoid spurious interrupt
@@ -1228,6 +1262,8 @@ static void ath11k_pci_shutdown(struct pci_dev *pdev)
 static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
 {
 	struct ath11k_base *ab = dev_get_drvdata(dev);
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+	struct pci_dev *pdev = to_pci_dev(dev);
 	int ret;
 
 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
@@ -1235,9 +1271,28 @@ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
 		return 0;
 	}
 
+	/*
+	 * Wake-on-WLAN keeps the firmware running from host memory, so the
+	 * chip has to keep its power and its link. The QCA6390 reports PME
+	 * from D3cold, which lets the host take the link down and assert
+	 * PERST#; MHI then finds its rings gone on resume.
+	 */
+	if (device_may_wakeup(dev) && !pdev->no_d3cold) {
+		pci_d3cold_disable(pdev);
+		ab_pci->wow_no_d3cold = true;
+	}
+
 	ret = ath11k_core_suspend(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
+
+	/*
+	 * For WoW the device stays in D0 with bus mastering on, so that the
+	 * firmware can page code in and send its wake MSI. With the state
+	 * saved here the PCI core leaves the power state alone.
+	 */
+	if (device_may_wakeup(dev))
+		pci_save_state(pdev);
 
 	return 0;
 }
@@ -1245,6 +1300,7 @@ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
 static __maybe_unused int ath11k_pci_pm_resume(struct device *dev)
 {
 	struct ath11k_base *ab = dev_get_drvdata(dev);
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
 	int ret;
 
 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
@@ -1255,6 +1311,11 @@ static __maybe_unused int ath11k_pci_pm_resume(struct device *dev)
 	ret = ath11k_core_resume(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to resume core: %d\n", ret);
+
+	if (ab_pci->wow_no_d3cold) {
+		pci_d3cold_enable(to_pci_dev(dev));
+		ab_pci->wow_no_d3cold = false;
+	}
 
 	return ret;
 }

@@ -9406,6 +9406,12 @@ int ath11k_wmi_wow_enable(struct ath11k *ar)
 
 	cmd->enable = 1;
 	cmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;
+	/*
+	 * As the vendor driver sends it for a system suspend: without
+	 * these flags the QCA6390 firmware never sends its wake MSI.
+	 */
+	cmd->flags = WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW |
+		     WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP;
 	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable\n");
 
 	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);
@@ -9445,6 +9451,38 @@ int ath11k_wmi_scan_prob_req_oui(struct ath11k *ar,
 	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_SCAN_PROB_REQ_OUI_CMDID);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to send WMI_SCAN_PROB_REQ_OUI_CMDID\n");
+		dev_kfree_skb(skb);
+	}
+
+	return ret;
+}
+
+int ath11k_wmi_wow_set_action_wake_up(struct ath11k *ar, u32 vdev_id,
+				       u32 operation, const u32 *category_map)
+{
+	struct wmi_wow_set_action_wake_up_cmd *cmd;
+	struct sk_buff *skb;
+	int ret, i;
+
+	skb = ath11k_wmi_alloc_skb(ar->wmi->wmi_ab, sizeof(*cmd));
+	if (!skb)
+		return -ENOMEM;
+
+	cmd = (struct wmi_wow_set_action_wake_up_cmd *)skb->data;
+	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_WOW_SET_ACTION_WAKE_UP_CMD) |
+			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+	cmd->vdev_id = vdev_id;
+	cmd->operation = operation;
+	for (i = 0; i < WMI_WOW_ACTION_CATEGORY_WORDS; i++)
+		cmd->action_category_map[i] = category_map ? category_map[i] : 0;
+
+	ath11k_dbg(ar->ab, ATH11K_DBG_WMI,
+		   "tlv wow set action wake up vdev_id %d operation %d map0 0x%08x\n",
+		   vdev_id, operation, cmd->action_category_map[0]);
+
+	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_SET_ACTION_WAKE_UP_CMDID);
+	if (ret) {
+		ath11k_warn(ar->ab, "failed to send WMI_WOW_SET_ACTION_WAKE_UP_CMDID\n");
 		dev_kfree_skb(skb);
 	}
 

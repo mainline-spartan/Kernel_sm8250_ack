@@ -5911,6 +5911,9 @@ enum wmi_wow_wakeup_event {
 	WOW_EVENT_MAX,
 };
 
+#define WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP	BIT(4)
+#define WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW		BIT(5)
+
 enum wmi_wow_interface_cfg {
 	WOW_IFACE_PAUSE_ENABLED,
 	WOW_IFACE_PAUSE_DISABLED
@@ -6057,6 +6060,21 @@ enum wmi_tlv_pattern_type {
 	sizeof(struct rfc1042_hdr))
 #define WOW_MAX_REDUCE	(WOW_HDR_LEN - sizeof(struct ethhdr) - \
 	offsetof(struct ieee80211_hdr_3addr, addr1))
+
+#define WMI_WOW_ACTION_CATEGORY_WORDS	8
+
+enum wmi_wow_action_wakeup_operation {
+	WMI_WOW_ACTION_WAKEUP_OPERATION_RESET = 0,
+	WMI_WOW_ACTION_WAKEUP_OPERATION_SET = 1,
+};
+
+/* Which 802.11 action frame categories may wake the host in WoW */
+struct wmi_wow_set_action_wake_up_cmd {
+	u32 tlv_header;
+	u32 vdev_id;
+	u32 operation;
+	u32 action_category_map[WMI_WOW_ACTION_CATEGORY_WORDS];
+} __packed;
 
 struct wmi_wow_add_del_event_cmd {
 	u32 tlv_header;
@@ -6601,6 +6619,8 @@ int ath11k_wmi_wow_del_pattern(struct ath11k *ar, u32 vdev_id, u32 pattern_id);
 int ath11k_wmi_wow_add_pattern(struct ath11k *ar, u32 vdev_id, u32 pattern_id,
 			       const u8 *pattern, const u8 *mask,
 			       int pattern_len, int pattern_offset);
+int ath11k_wmi_wow_set_action_wake_up(struct ath11k *ar, u32 vdev_id,
+				       u32 operation, const u32 *category_map);
 int ath11k_wmi_wow_add_wakeup_event(struct ath11k *ar, u32 vdev_id,
 				    enum wmi_wow_wakeup_event event,
 				    u32 enable);
