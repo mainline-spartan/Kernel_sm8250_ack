@@ -112,6 +112,23 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - **Recovery path:**
   Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`) containing verified kernel `7.2.0`. A backup of `boot_b` is present at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`. Live flashing and reboot require owner authorization.
 
+### 4. Float voltage verification and live measurements (2026-11-30)
+Measured repeatedly on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-ga9a912406fd2`:
+- **Live Charger Registers (`/sys/kernel/debug/regmap/0-02/registers`):**
+  - `1070: 74` (`FLOAT_VOLTAGE_CFG`): value `0x74` (116 decimal). Hardware formula is $3.60\,\text{V} + \text{reg} \times 10\,\text{mV}$, which evaluates to $3.60\,\text{V} + 1.16\,\text{V} = 4.76\,\text{V}$.
+  - `1006: 45` (`BATTERY_CHARGER_STATUS_1`): bits [2:0] = 5 (`TERMINATE_CHARGE`), bit 6 = 1 (`ZERO_CHARGE_CURRENT`). Transitions to `0x47` (`DISABLE_CHARGE`) on VBUS disconnect.
+  - `1007: 08` (`BATTERY_CHARGER_STATUS_2`): bit 3 = 1 (`BATT_GT_FULL_ON_BIT`), bit 4 = 0 (`VBATT_GTET_FLOAT_VOLTAGE_BIT`).
+  - `10c0: 04` (`CHGR_ENG_CHARGING_CFG`): bit 3 `CHGR_ITERM_USE_ANALOG_BIT` is 0 (ADC fuel-gauge termination comparator active in running kernel).
+- **Device-Tree Battery Ceiling vs. Driver Calculation:**
+  - Device tree specifies `voltage-max-design-microvolt = <4350000>` (4.35 V) in `arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodlep.dts`.
+  - Running kernel `7.2.0-ga9a912406fd2` used the legacy formula `(vmax - 3487500) / 7500 + 1 = (4350000 - 3487500) / 7500 + 1 = 116 (0x74)`, erroneously programming 4.76 V into the PM8150B hardware.
+  - Unbooted commit `985739ddb44e` corrects the formula to `(vmax - 3600000) / 10000 = (4350000 - 3600000) / 10000 = 75 (0x4b)`, which programs exactly 4.350 V into `FLOAT_VOLTAGE_CFG`.
+- **Battery Fuel Gauge Telemetry (`bq27411-0`):**
+  - When full at zero current (online), `bq27411` reports `voltage_now = 4427000 - 4444000` µV (4.427 - 4.444 V), `current_now = 0` µA, `status = Full` (FC flag set).
+  - Physical BLP759 cell rating is 3.87 V nominal, with a 4.40 - 4.45 V limited charge voltage; 4.428 - 4.444 V represents the true resting open-circuit voltage of a full healthy cell.
+  - Under system load (-380 to -440 mA while discharging on battery), cell voltage drops to ~4.31 - 4.33 V across cell/pack ESR ($\approx 280\,\text{m}\Omega$).
+  - Overcharge past 4.44 V to 4.76 V did not occur on the running system because the default ADC comparator saw 0 mA from the absent internal FG Gen4, tripping early termination (`TERMINATE_CHARGE`) when entering taper/CV mode.
+
 ## QCA6390 (ath11k) Wake-on-WLAN and PCIe/MHI sleep stability (2026-11-29, Issue #13)
 
 Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-ga9a912406fd2`, date 2026-11-29T16:15:22+01:00.
