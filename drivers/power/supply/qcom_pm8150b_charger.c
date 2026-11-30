@@ -82,6 +82,7 @@
 #define FLOAT_VOLTAGE_MIN_UV			3600000
 #define FLOAT_VOLTAGE_MAX_UV			4790000
 #define FLOAT_VOLTAGE_STEP_UV			10000
+#define FLOAT_VOLTAGE_CEILING_UV		4350000
 
 #define CHGR_ENG_CHARGING_CFG			0xc0
 #define CHGR_ITERM_USE_ANALOG_BIT		BIT(3)
@@ -306,6 +307,10 @@ struct smb5_register {
  * @usb_in_i_chan:	USB_IN current measurement channel
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
+ * @gauge:		Fuel gauge power supply instance
+ * @policy_work:	Worker for periodic charging supervision
+ * @batt_full:		True when battery reached full cutoff threshold
+ * @current_zone:	Currently active temperature zone
  * @lock:		Mutex protecting charger state updates
  * @ready:		True once probing and initial setup complete
  * @has_tcpm:		True if TCPM power supply is specified
@@ -331,6 +336,10 @@ struct smb5_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+	struct power_supply *gauge;
+	struct delayed_work policy_work;
+	bool batt_full;
+	int current_zone;
 	struct mutex lock;
 	bool ready;
 	bool has_tcpm;
@@ -349,6 +358,7 @@ static enum power_supply_property smb5_properties[] = {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -463,6 +473,11 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 		return rc;
 	}
 
+	if (chip->batt_full) {
+		*val = POWER_SUPPLY_STATUS_FULL;
+		return 0;
+	}
+
 	rc = regmap_bulk_read(chip->regmap,
 			      chip->base + BATTERY_CHARGER_STATUS_1, &stat, 2);
 	if (rc < 0) {
@@ -532,6 +547,58 @@ static int smb5_set_charge_current(struct smb5_chip *chip, int current_ua)
 	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
 			    current_ua / CURRENT_SCALE_FACTOR);
 }
+
+static int smb5_set_float_voltage(struct smb5_chip *chip, int fv_uv)
+{
+	int val;
+
+	/* Hard safety ceiling: never exceed 4.35 V */
+	if (fv_uv > FLOAT_VOLTAGE_CEILING_UV)
+		fv_uv = FLOAT_VOLTAGE_CEILING_UV;
+	if (fv_uv < FLOAT_VOLTAGE_MIN_UV)
+		fv_uv = FLOAT_VOLTAGE_MIN_UV;
+
+	val = (fv_uv - FLOAT_VOLTAGE_MIN_UV) / FLOAT_VOLTAGE_STEP_UV;
+	return regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+				  FLOAT_VOLTAGE_SETTING_MASK, val);
+}
+
+static int smb5_get_float_voltage(struct smb5_chip *chip, int *fv_uv)
+{
+	unsigned int val = 0;
+	int rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &val);
+
+	if (rc < 0)
+		return rc;
+
+	*fv_uv = FLOAT_VOLTAGE_MIN_UV + (val & FLOAT_VOLTAGE_SETTING_MASK) * FLOAT_VOLTAGE_STEP_UV;
+	return 0;
+}
+
+static ssize_t float_voltage_cfg_show(struct device *dev,
+				      struct device_attribute *attr,
+				      char *buf)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct smb5_chip *chip = power_supply_get_drvdata(psy);
+	unsigned int val = 0;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &val);
+	if (rc < 0)
+		return rc;
+
+	val &= FLOAT_VOLTAGE_SETTING_MASK;
+	return sysfs_emit(buf, "0x%02x (%u uV)\n", val,
+			  FLOAT_VOLTAGE_MIN_UV + val * FLOAT_VOLTAGE_STEP_UV);
+}
+static DEVICE_ATTR_RO(float_voltage_cfg);
+
+static struct attribute *smb5_charger_attrs[] = {
+	&dev_attr_float_voltage_cfg.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb5_charger);
 
 static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
 {
@@ -747,6 +814,164 @@ unlock:
 	mutex_unlock(&chip->lock);
 }
 
+struct smb5_temp_zone {
+	int min_dc;		/* tenths of degree C (e.g. -20 = -2.0 C) */
+	int fv_uv;		/* target float voltage */
+	int fcc_ua;		/* fast charge current */
+	int full_uv;		/* cell voltage threshold for full */
+	int recharge_uv;	/* recharge delta below float voltage */
+};
+
+#define ZONE_TOO_COLD		-1
+#define ZONE_COLD		0
+#define ZONE_COOL		1
+#define ZONE_NORMAL		2
+#define ZONE_WARM		3
+#define ZONE_TOO_HOT		4
+
+static const struct smb5_temp_zone smb5_zones[] = {
+	{ -20, 3980000,  300000, 3980000, 400000 }, /* -2.0C to 0.0C: 300 mA, 3.98 V */
+	{   0, 4350000, 1200000, 4340000, 200000 }, /*  0.0C to 5.0C: 1.2 A, 4.35 V */
+	{  50, 4350000, 2000000, 4340000, 200000 }, /*  5.0C to 45.0C: 2.0 A, 4.35 V */
+	{ 450, 4130000, 1100000, 4100000, 200000 }, /* 45.0C to 50.0C: 1.1 A, 4.13 V */
+};
+
+#define POLICY_FALLBACK_FV_UV	3980000
+#define POLICY_FALLBACK_FCC_UA	500000
+#define POLICY_HARD_STOP_UV	4350000
+#define POLICY_HARD_STOP_MAX_UV	4360000
+#define POLICY_ITERM_UA		230000
+#define POLICY_INTERVAL		(5 * HZ)
+
+static void smb5_policy_work(struct work_struct *work)
+{
+	struct smb5_chip *chip = container_of(work, struct smb5_chip, policy_work.work);
+	const struct smb5_temp_zone *z = NULL;
+	int temp = 0, vbat = 0, ibat = 0, usb_online = 0, gauge_status = 0;
+	int rc, zone = ZONE_NORMAL, max_fcc, target_fv;
+	bool gauge_ok = false;
+
+	mutex_lock(&chip->lock);
+	if (!chip->ready)
+		goto unlock;
+
+	/* Find fuel gauge if not already attached */
+	if (!chip->gauge) {
+		chip->gauge = power_supply_get_by_reference(dev_fwnode(chip->dev),
+							    "qcom,fuel-gauge");
+		if (IS_ERR_OR_NULL(chip->gauge))
+			chip->gauge = power_supply_get_by_name("bq27411-0");
+		if (IS_ERR_OR_NULL(chip->gauge))
+			chip->gauge = NULL;
+		else
+			dev_info(chip->dev, "charging supervisor attached to fuel gauge %s\n",
+				 chip->gauge->desc->name);
+	}
+
+	smb5_get_prop_usb_online(chip, &usb_online);
+
+	/* Read fuel gauge properties */
+	if (chip->gauge) {
+		union power_supply_propval val;
+
+		rc = power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_TEMP, &val);
+		if (!rc) {
+			temp = val.intval;
+			rc = power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val);
+			if (!rc) {
+				vbat = val.intval;
+				rc = power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_CURRENT_NOW, &val);
+				if (!rc) {
+					ibat = val.intval;
+					gauge_ok = (temp >= -400 && temp <= 1000 &&
+						    vbat >= 2000000 && vbat <= 5000000);
+				}
+			}
+		}
+		if (!power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_STATUS, &val))
+			gauge_status = val.intval;
+	}
+
+	if (!gauge_ok) {
+		/* Fallback safe limits if fuel gauge unavailable or readings invalid */
+		smb5_set_float_voltage(chip, POLICY_FALLBACK_FV_UV);
+		smb5_set_charge_current(chip, POLICY_FALLBACK_FCC_UA);
+		goto pet_watchdog;
+	}
+
+	/* Temperature zone classification */
+	if (temp < -20) {
+		zone = ZONE_TOO_COLD;
+	} else if (temp < 0) {
+		zone = ZONE_COLD;
+	} else if (temp < 50) {
+		zone = ZONE_COOL;
+	} else if (temp <= 450) {
+		zone = ZONE_NORMAL;
+	} else if (temp <= 500) {
+		zone = ZONE_WARM;
+	} else {
+		zone = ZONE_TOO_HOT;
+	}
+
+	/* Temperature protection cutoff */
+	if (zone == ZONE_TOO_COLD || zone == ZONE_TOO_HOT) {
+		if (chip->current_zone != zone)
+			dev_warn(chip->dev, "battery temperature %d.%d C out of range, charging disabled\n",
+				 temp / 10, abs(temp % 10));
+		smb5_set_prop_charging_enabled(chip, 0);
+		chip->current_zone = zone;
+		goto pet_watchdog;
+	}
+
+	z = &smb5_zones[zone];
+	target_fv = z->fv_uv;
+	if (chip->batt_info && chip->batt_info->voltage_max_design_uv > 0)
+		target_fv = min(target_fv, chip->batt_info->voltage_max_design_uv);
+	if (target_fv > FLOAT_VOLTAGE_CEILING_UV)
+		target_fv = FLOAT_VOLTAGE_CEILING_UV;
+
+	max_fcc = z->fcc_ua;
+	if (chip->batt_info && chip->batt_info->constant_charge_current_max_ua > 0)
+		max_fcc = min(max_fcc, chip->batt_info->constant_charge_current_max_ua);
+
+	if (chip->current_zone != zone) {
+		dev_info(chip->dev, "temperature zone %d -> %d (%d.%d C), float %d uV, fcc %d uA\n",
+			 chip->current_zone, zone, temp / 10, abs(temp % 10), target_fv, max_fcc);
+		chip->current_zone = zone;
+	}
+
+	smb5_set_float_voltage(chip, target_fv);
+	smb5_set_charge_current(chip, max_fcc);
+
+	/* Hard voltage stop and full termination */
+	if (vbat >= POLICY_HARD_STOP_MAX_UV ||
+	    (vbat >= target_fv && ibat <= POLICY_ITERM_UA) ||
+	    gauge_status == POWER_SUPPLY_STATUS_FULL) {
+		if (!chip->batt_full) {
+			dev_info(chip->dev, "battery full/cutoff reached at %d uV, %d uA, charging stopped\n",
+				 vbat, ibat);
+			chip->batt_full = true;
+			smb5_set_prop_charging_enabled(chip, 0);
+			power_supply_changed(chip->chg_psy);
+		}
+	} else if (chip->batt_full && vbat < target_fv - z->recharge_uv) {
+		dev_info(chip->dev, "battery discharged to %d uV, resuming charging\n", vbat);
+		chip->batt_full = false;
+		if (usb_online)
+			smb5_set_prop_charging_enabled(chip, 1);
+		power_supply_changed(chip->chg_psy);
+	}
+
+pet_watchdog:
+	/* Pet the PMIC charger watchdog */
+	regmap_write(chip->regmap, chip->base + BARK_BITE_WDOG_PET, BARK_BITE_WDOG_PET_BIT);
+	schedule_delayed_work(&chip->policy_work, POLICY_INTERVAL);
+
+unlock:
+	mutex_unlock(&chip->lock);
+}
+
 static void smb5_stop(void *data)
 {
 	struct smb5_chip *chip = data;
@@ -755,6 +980,7 @@ static void smb5_stop(void *data)
 	chip->ready = false;
 	mutex_unlock(&chip->lock);
 	cancel_delayed_work_sync(&chip->status_change_work);
+	cancel_delayed_work_sync(&chip->policy_work);
 	smb5_set_prop_charging_enabled(chip, 0);
 	regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
 			   USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
@@ -851,6 +1077,8 @@ static int smb5_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		return smb5_get_iio_chan(chip, chip->usb_in_v_chan,
 					 &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		return smb5_get_float_voltage(chip, &val->intval);
 	case POWER_SUPPLY_PROP_ONLINE:
 		return smb5_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
@@ -891,6 +1119,9 @@ static int smb5_set_property(struct power_supply *psy,
 		chip->user_current_limit = val->intval;
 		mod_delayed_work(system_wq, &chip->status_change_work, 0);
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		ret = smb5_set_float_voltage(chip, val->intval);
+		break;
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 		ret = smb5_set_prop_charging_enabled(chip, val->intval);
 		break;
@@ -910,6 +1141,7 @@ static int smb5_property_is_writable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
 		return 1;
 	default:
@@ -1126,6 +1358,7 @@ static int smb5_probe(struct platform_device *pdev)
 
 	supply_config.drv_data = chip;
 	supply_config.fwnode = pdev->dev.fwnode;
+	supply_config.attr_grp = smb5_charger_groups;
 
 	desc = devm_kzalloc(chip->dev, sizeof(smb5_psy_desc), GFP_KERNEL);
 	if (!desc)
@@ -1149,6 +1382,7 @@ static int smb5_probe(struct platform_device *pdev)
 				     "Failed to get battery info\n");
 
 	INIT_DELAYED_WORK(&chip->status_change_work, smb5_status_change_work);
+	INIT_DELAYED_WORK(&chip->policy_work, smb5_policy_work);
 	rc = devm_add_action_or_reset(chip->dev, smb5_stop, chip);
 	if (rc)
 		return rc;
@@ -1157,12 +1391,13 @@ static int smb5_probe(struct platform_device *pdev)
 	if (fv_uv < FLOAT_VOLTAGE_MIN_UV || fv_uv > FLOAT_VOLTAGE_MAX_UV)
 		return dev_err_probe(chip->dev, -EINVAL,
 				     "Invalid battery voltage %d uV\n", fv_uv);
-	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
-				FLOAT_VOLTAGE_SETTING_MASK,
-				(fv_uv - FLOAT_VOLTAGE_MIN_UV) / FLOAT_VOLTAGE_STEP_UV);
+	if (fv_uv > FLOAT_VOLTAGE_CEILING_UV)
+		fv_uv = FLOAT_VOLTAGE_CEILING_UV;
+	rc = smb5_set_float_voltage(chip, fv_uv);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
-	dev_info(chip->dev, "float voltage %d uV\n", fv_uv);
+	dev_info(chip->dev, "float voltage %d uV (reg 0x%02x)\n", fv_uv,
+		 (fv_uv - FLOAT_VOLTAGE_MIN_UV) / FLOAT_VOLTAGE_STEP_UV);
 
 	rc = smb5_set_charge_current(chip,
 				     chip->batt_info->constant_charge_current_max_ua);
@@ -1230,6 +1465,7 @@ static int smb5_probe(struct platform_device *pdev)
 	chip->ready = true;
 	mutex_unlock(&chip->lock);
 	smb5_queue_status_work(chip);
+	schedule_delayed_work(&chip->policy_work, 0);
 
 	return 0;
 }
