@@ -197,6 +197,65 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - **Blocked verification:**
   Live on-device testing (flashing candidate to `boot_b`, triggering `s2idle` system suspend, and verifying wake-on-WLAN via magic packet from an AP/peer) requires owner authorization to flash, reboot, and suspend.
 
+## SDX55M spontaneous death diagnostics, link recovery variants, and test plan (2026-12-02, Issue #15)
+
+Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-g73a45a46b050`, date 2026-12-02.
+
+### 1. Recorded incidents on `mb005` (no identifiers, SIM data, or raw dumps)
+
+| Boot IDX | Boot ID | Kernel | Boot -> Failure (CET) | Uptime at failure | Runtime PM / M3 | Tail lines (sanitized) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `-32` | `73bd29637ea44f0f99f8f89a5a8ae4cc` | `7.2.0-g398cbb77e1ee` | `11-22 03:19:27` -> `09:02:17` | `5h 42m 50s` | 0 M3 (never reached MM) | `Wait for device to enter SBL or Mission mode` -> `Device died` -> `unlocked secondary bus reset` -> `retraining failed` -> `Data Link Layer Link Active not set in 100 msec` -> `Recovery failed: -25` |
+| `-10` | `fef93284092341a49a3fe2a6ad148b6f` | `7.2.0-g6c71d80b5a83` | `11-25 08:15:11` -> `11:46:10` | `3h 30m 59s` | `auto`, 1110 M3 | `Did not enter M0 state, MHI state: M3, PM state: M3->M0` -> `failed to resume device: -5` -> `Data Link Layer Link Active not set in 100 msec` -> `Recovery failed: -25` |
+| `-3` | `7e3cb6db9b634d34b828f724231e3780` | `7.2.0-ga9a912406fd2` | `11-29 14:09:51` -> `11-30 09:38:14` | `19h 28m 23s` | 268 M3 before `80-sdx55-pm.rules` at 15:01; `on` (0 M3) for last 18h 36m 40s | `Device died` -> `Exiting with PM state: DISABLE, MHI state: RESET` -> `retraining failed` -> `Data Link Layer Link Active not set in 100 msec` -> `Recovery failed: -25` |
+| `-2` | `073038df5a6344b4b41e917ab15be931` | `7.2.0-g73a45a46b050` | `11-30 19:45:42` -> `11-30 19:46:33` | `51s` (~3s after SBL) | `on`, 0 M3 | `mhi0_SAHARA: MEMORY DEBUG cmd received` (29 ranges) -> `Device died` -> `Data Link Layer Link Active not set in 100 msec` -> `Recovery failed: -25` |
+| `-1` | `449cbc61f195429ea35d62160a792c64` | `7.2.0-g73a45a46b050` | `12-01 23:12:06` -> `12-02 13:56:10` | `14h 44m 04s` (`14h 36m 16s` in MM) | `on`, 0 M3 | `Device died` -> `Exiting with PM state: DISABLE, MHI state: RESET` -> `retraining failed` -> `Data Link Layer Link Active not set in 100 msec` -> `Recovery failed: -25` |
+
+Current live baseline on `mb005` (`boot 0`, `946837cdc9a94b548e38f5688fc93338`, kernel `7.2.0-g73a45a46b050`): `0002:01:00.0` `power/control=on`, `runtime_status=active`, `mhi0` active in Mission Mode, ModemManager `connected`.
+
+### 2. Implementation (verified without reboot where applicable)
+
+- **MHI / PCIe failure-register logging (zero identifying data):**
+  - `mhi_log_error_regs()` (`drivers/bus/mhi/host/main.c`, `include/linux/mhi.h`) logs the `Error Fatal Detect` source, MHI `pm`/`dev`/`ee` states, `M0`/`M2`/`M3` counters, and (only when PCIe vendor + Root Port `DLLLA` are valid) `MHICTRL`, `MHISTATUS`, `BHI_EXECENV`, `BHI_STATUS`, `BHI_ERRCODE`, `BHI_ERRDBG1..3`, `BHIE_TXVECSTATUS`, `BHIE_RXVECSTATUS`. `BHI_SERIALNU`, `BHI_MSMHWID`, `BHI_OEMPKHASH`, and DMA addresses are never logged.
+  - Called at every error/fatal transition in `main.c` (`intvec_*`, `ev_ring_sys_err`, `ctrl_ev_sys_err`), `pm.c` (`mission_mode_bad_ee`, `sys_err_reset_timeout`, `pm_resume_m0_timeout`), `boot.c` (`fw_dl_bhi`, `fw_dl_bhie`), and `pci_generic.c` (`health_check_linkdown`, `status_cb_*`, `runtime_resume_*`, `pci_error_detected`, `recovery_work`) before `mhi_power_down(..., false)` overwrites `pm_state`.
+  - `mhi_pci_log_failure()` (`drivers/bus/mhi/host/pci_generic.c`) additionally logs endpoint `vendor`, `current_state`, runtime-PM state, and upstream Root Port `0002:00:00.0` `LNKSTA`/`LNKCTL`/`DEVSTA`/`SLTSTA`.
+  - Exposes read-only sysfs attributes `mhi_recovery_state` (`ok`, `recovering`, `failed:<errno>`) and `mhi_last_error` on `0002:01:00.0`, and emits `KOBJ_CHANGE` uevents with `MHI_RECOVERY=FAILED|RECOVERED`.
+- **Link-recovery variants (runtime-selectable, default `recovery_mode=0`):**
+  - `mhi_pci_generic.recovery_mode=0` (default): standard `pci_try_reset_function()`.
+  - `mhi_pci_generic.recovery_mode=1`: after `pci_try_reset_function()` fails, attempts `mhi_pci_extended_sbr()` (locks `0002:00:00.0` and `0002:01:00.0`, holds `PCI_BRIDGE_CTL_BUS_RESET` for `sbr_hold_ms` ms, default 100 ms, waits 100 ms `Trhfa`, polls `DLLLA` + `PCI_VENDOR_ID` up to 1000 ms) and `mhi_pci_reinit_after_reset()`.
+  - `mhi_pci_generic.recovery_mode=2`: after extended SBR fails, attempts `qcom_pcie_controller_reset()` (`drivers/pci/controller/dwc/pcie-qcom.c`, `include/linux/pcie-qcom.h`) on `1c10000.pcie` (`pcie2` only): asserts `PERST#`, stops link, powers off PHY and controller clocks/regulators for `hold_ms`, re-initializes `GCC_PCIE_2_BCR`/PARF/PHY, deasserts `PERST#`, re-programs SMMU BDF-to-SID (`config_sid`), `dw_pcie_setup_rc()` + MSI init, starts LTSSM, waits for link, and restores bridge/endpoint PCI state before MHI power-up.
+- **Userspace failure visibility (`Documentation/instantnoodlep/modem-userspace/`):**
+  - `sdx55-modem-health`, `81-sdx55-modem-health.rules`, `sdx55-modem-health.service`, and `test-sdx55-modem-health.py` classify `MODEM_DEAD` (exit 2, `/run/sdx55-modem-dead`) vs `SIM_MISSING` (exit 3) vs `MODEM_HEALTHY` (exit 0).
+  - Verified live on `mb005` (`MODEM_HEALTHY`, exit 0) and offline via `test-sdx55-modem-health.py` (4/4 tests passing, including `boot -1` incident log replay).
+
+### 3. Documented test plan (`pcie_aspm=off` and link-recovery variants)
+
+Live execution requires owner authorization to flash and reboot `mb005`:
+1. **Stage and install:**
+   - Install `/lib/modules/<release>` and run `depmod <release>`; run `sdx55-stage.sh stage` for the new release; install `sdx55-modem-health`, `81-sdx55-modem-health.rules`, and `sdx55-modem-health.service`; back up `boot_b`, flash `boot-candidate.img` to `boot_b`, verify readback SHA-256, keep `boot_a` untouched as fallback (`fastboot --set-active=a`).
+2. **Test 1 — `pcie_aspm=off` >20 h soak:**
+   - Boot with `pcie_aspm=off` appended to kernel cmdline (`0002:01:00.0` / `0002:00:00.0` ASPM disabled; verify `lnkctl` ASPM bits = 0 and `power/control=on`).
+   - Observe >20 h uptime. Record whether `Device died` recurs; if it does, collect `MHI failure` and `Error Fatal Detect` lines (`BHI_ERR*`, `BHIE_*`, `LNKSTA`/`DEVSTA`).
+3. **Test 2 — Link-recovery Variant A (extended SBR):**
+   - Set `echo 1 > /sys/module/mhi_pci_generic/parameters/recovery_mode` (or `mhi_pci_generic.recovery_mode=1` on cmdline; test `sbr_hold_ms=100`, `200`, `500` if needed).
+   - On failure (or controlled link-drop test), record whether `extended SBR` restores `DLLLA`, vendor `0x17cb`, and `mhi0` Mission Mode without reboot.
+4. **Test 3 — Link-recovery Variant B (`pcie2` controller reset):**
+   - Set `echo 2 > /sys/module/mhi_pci_generic/parameters/recovery_mode` (or `mhi_pci_generic.recovery_mode=2` on cmdline).
+   - On failure, record whether `qcom_pcie_controller_reset` restores `1c10000.pcie` link, SMMU SIDs, MSIs, and `mhi0` Mission Mode without reboot.
+5. **Test 4 — Userspace failure report:**
+   - When recovery fails (`mhi_recovery_state` = `failed:*`), verify `/run/sdx55-modem-health.state` (`STATE=MODEM_DEAD`), `/run/sdx55-modem-dead`, and `journalctl -u sdx55-modem-health` report `MODEM_DEAD` (distinct from `SIM_MISSING`).
+
+### 4. Staged artifact and recovery path
+
+- **Kernel version:** `7.2.0-ga01a3d67b46e` (clean build from commits `1ba19fcbc95a` and `a01a3d67b46e`).
+- **Staging directory:** `/home/user/mb005-build/newboot-sdx55-diag-a01a3d67b46e/` (`SHA256SUMS` verified via `sha256sum -c`)
+  - `Image.gz`: 15,201,678 bytes, SHA-256 `d6de1f195c71be4ec4b92be03fc068b0f9a718c2263bd4e2bb5d598fec3e29d2`
+  - `sm8250-oneplus-instantnoodlep.dtb`: 144,512 bytes, SHA-256 `04326f98550b2f82d9b8932107d29570ae1045f366fb1c677a6b89fda46843bc`
+  - `initramfs-deferred-mhi.zst`: 28,167,991 bytes, SHA-256 `15cf844dc101e9691681411879f102e63ef6ad79996c578d7c1918ab748dfc1b`
+  - `boot-candidate.img`: 43,524,096 bytes, SHA-256 `c4187c42c7f7ae25d86dd23d112045fb145782f30591b2b01ca54be54ce8fc9b`
+  - Modules staged: `/home/user/mb005-build/newboot-sdx55-diag-a01a3d67b46e/modinstall/lib/modules/7.2.0-ga01a3d67b46e/`
+- **Recovery path:** Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`), with `boot_b` backup at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`. Flashing and reboot require owner authorization.
+
 ## Known open issues
 
 - GPU devfreq thermal cooling was disabled in the kernel config; a source fix (`CONFIG_DEVFREQ_THERMAL=y`) was merged in `8cd047b96e1e` on 2026-11-21 and [#1](https://github.com/omnipha/linux-qualcomm-sm8250/issues/1) is closed; on-device verification still requires flashing the new kernel.
@@ -206,6 +265,7 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - SSC sensors (accelerometer, gyroscope, light, proximity, magnetometer/compass) are verified live on this unit with commits `a6e6be3303c6`, `2620e8e643a6`, and `a9a912406fd2` ([#6](https://github.com/omnipha/linux-qualcomm-sm8250/issues/6)).
 - PM8150B charging USB-A detection fallback, analog current-sense charge termination, 4.35 V float voltage ceiling, JEITA thermal zones, and supervisory hard voltage cutoff are implemented in commits `985739ddb44e`, `0b8494b9d8d1`, and the charging safety updates on `main` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate staged under `/home/user/mb005-build/newboot-charging-safety/` with authorized flash to `boot_b` and automated rollback verification.
 - QCA6390 (ath11k) Wake-on-WLAN without PCIe/MHI crash across system sleep is implemented in commits `130c49287c25` and `11de916f1109` ([#13](https://github.com/omnipha/linux-qualcomm-sm8250/issues/13)), with NetworkManager package `networkmanager-99991.58.0-r4`. Boot candidate `boot-candidate.img` (SHA-256 `2471ba40082de8e9b2e6821817fd1f958aa67c1036a2af603da0a20d56d1bec0`) staged under `/home/user/mb005-build/newboot-wowlan-b51fdca4b5a1/`; on-device suspend/resume and magic packet wake testing require owner authorization to flash, reboot, and suspend.
+- SDX55M spontaneous death (`Device died`, `Recovery failed: -25`) diagnostics, runtime-selectable link-recovery variants, and `sdx55-modem-health` userspace reporter are implemented in commits `1ba19fcbc95a` and `a01a3d67b46e` ([#15](https://github.com/omnipha/linux-qualcomm-sm8250/issues/15)), with boot candidate staged under `/home/user/mb005-build/newboot-sdx55-diag-a01a3d67b46e/`; `pcie_aspm=off` soak and link-recovery testing require owner authorization to flash and reboot.
 
 ## Not verified
 
