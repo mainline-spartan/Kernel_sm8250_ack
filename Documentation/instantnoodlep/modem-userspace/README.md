@@ -23,6 +23,7 @@ What was installed on the test unit from that revision:
 | `modemstate.py` | `/usr/local/bin/sdx55-modemstate` | sets the modem online/offline over QMI DMS |
 | `sdx55-gnss.py` | `/usr/local/bin/sdx55-gnss` | clean-room QMI LOC client over QRTR (fallback for gpsd to `/dev/gnss-sdx55`) |
 | `80-sdx55-pm.rules` | `/etc/udev/rules.d/80-sdx55-pm.rules` | event-driven udev rule holding PCIe `power/control=on` after Mission Mode |
+| `sdx55-modem-health` | `/usr/local/bin/sdx55-modem-health`, `81-sdx55-modem-health.rules`, `sdx55-modem-health.service` | classifies `MODEM_DEAD` vs `SIM_MISSING` on MHI/PCI failure without identifying data |
 | rules and conf | `78-mm-sdx55-qrtr.rules`, `sdx55-mhi-net.conf`, ModemManager drop-in | port tagging, module load, MM settings |
 
 ## Event-Driven Runtime-PM Rule (`80-sdx55-pm.rules`)
@@ -118,6 +119,32 @@ When applications require `gpsd` or a standard POSIX pseudo-terminal interface, 
 - **Self-Test Option:** `python3 sdx55-gnss.py --test [seconds]` runs a standalone verification test checking discovery, session start, NMEA stream capture, fix inspection, and session stop.
 - **Integration with gpsd:** Verified with `gpsd 3.27.3-r1` (`gpsd -N -D 2 -S 2947 /dev/gnss-sdx55`; `gpsd` is inactive by default). `gpsd` auto-detects driver `NMEA0183` and serves sentences via `gpspipe -r` (raw NMEA) and `gpspipe -w` (JSON TPV/SKY reports).
 - **Usage Rule:** Do not run `sdx55-gnss.py` while ModemManager holds an active GPS session to prevent conflicting requests over QRTR. The systemd units `sdx55-gnss.service` and `sdx55-gnss-sleep.service` are kept disabled by default for fallback use.
+
+## Failure Visibility (`sdx55-modem-health`)
+
+When the SDX55M modem dies (`Device died` / `Recovery failed: -25`), the kernel destroys MHI channel devices (`mhi0_IP_HW0`, `mhi0_IPCR`) and ModemManager drops the modem object (`mmcli -L` prints `No modems were found`), which can be mistaken for a missing SIM or absent hardware.
+
+`sdx55-modem-health` inspects `/sys/bus/pci/devices/0002:01:00.0` (including `mhi_recovery_state` and `mhi_last_error`), `/sys/bus/mhi/devices/mhi0*`, current-boot kernel markers (`journalctl -k -b 0`), and `mmcli -L -J` / `mmcli -m <path> -J` (stripped of IMEI/IMSI/ICCID/operator fields) to classify the modem unambiguously:
+
+- `MODEM_DEAD` (exit 2): `mhi_recovery_state` is `failed:*` or MHI channels vanished after `Device died` / `Recovery failed` / `Did not enter M0` and ModemManager sees no modem (`NOT a missing SIM`). Writes `/run/sdx55-modem-dead` and `/run/sdx55-modem-health.{state,json}`.
+- `SIM_MISSING` (exit 3): Modem PCIe/MHI is alive in Mission Mode and ModemManager reports `state=failed` with `state-failed-reason` in `sim-missing`, `sim-error`, or `esim-no-profiles`.
+- `MODEM_FAILED` (exit 4): Modem alive in Mission Mode, ModemManager `state=failed` for another reason.
+- `MODEM_INIT` (exit 1): Modem still booting / waiting for Mission Mode or ModemManager.
+- `MODEM_HEALTHY` (exit 0): Modem alive in Mission Mode and registered/connected; removes any stale `/run/sdx55-modem-dead` marker.
+
+Install on the root filesystem (as root):
+```sh
+install -m 0755 Documentation/instantnoodlep/modem-userspace/sdx55-modem-health /usr/local/bin/sdx55-modem-health
+install -m 0644 Documentation/instantnoodlep/modem-userspace/81-sdx55-modem-health.rules /etc/udev/rules.d/81-sdx55-modem-health.rules
+install -m 0644 Documentation/instantnoodlep/modem-userspace/sdx55-modem-health.service /etc/systemd/system/sdx55-modem-health.service
+systemctl daemon-reload
+udevadm control --reload
+```
+
+Verify offline classification logic (no reboot or live fault required):
+```sh
+python3 Documentation/instantnoodlep/modem-userspace/test-sdx55-modem-health.py -v
+```
 
 ## Known state and limits
 
