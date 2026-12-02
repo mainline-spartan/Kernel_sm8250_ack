@@ -33,6 +33,7 @@ static DEFINE_IDA(mhi_controller_ida);
 const char * const mhi_ee_str[MHI_EE_MAX] = {
 	MHI_EE_LIST
 };
+EXPORT_SYMBOL_GPL(mhi_ee_str);
 
 #undef dev_st_trans
 #undef dev_st_trans_end
@@ -76,6 +77,7 @@ const char *to_mhi_pm_state_str(u32 state)
 
 	return mhi_pm_state_str[index];
 }
+EXPORT_SYMBOL_GPL(to_mhi_pm_state_str);
 
 static ssize_t serial_number_show(struct device *dev,
 				  struct device_attribute *attr,

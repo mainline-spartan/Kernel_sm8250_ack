@@ -617,6 +617,7 @@ error_ready_state:
 	}
 
 error_fw_load:
+	mhi_log_error_regs(mhi_cntrl, "fw_dl_bhi", true);
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	new_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_FW_DL_ERR);
 	write_unlock_irq(&mhi_cntrl->pm_lock);
@@ -639,6 +640,7 @@ int mhi_download_amss_image(struct mhi_controller *mhi_cntrl)
 			       &image_info->mhi_buf[image_info->entries - 1]);
 	if (ret) {
 		dev_err(dev, "MHI did not load AMSS, ret:%d\n", ret);
+		mhi_log_error_regs(mhi_cntrl, "fw_dl_bhie", true);
 		write_lock_irq(&mhi_cntrl->pm_lock);
 		new_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_FW_DL_ERR);
 		write_unlock_irq(&mhi_cntrl->pm_lock);

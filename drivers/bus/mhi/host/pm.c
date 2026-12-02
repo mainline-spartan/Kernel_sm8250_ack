@@ -405,6 +405,7 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
 		ee = mhi_get_exec_env(mhi_cntrl);
 
 	if (!MHI_IN_MISSION_MODE(ee)) {
+		mhi_log_error_regs(mhi_cntrl, "mission_mode_bad_ee", true);
 		mhi_cntrl->pm_state = MHI_PM_LD_ERR_FATAL_DETECT;
 		write_unlock_irq(&mhi_cntrl->pm_lock);
 		wake_up_all(&mhi_cntrl->state_event);
@@ -659,6 +660,8 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
 				 MHICTRL_RESET_MASK, 0, 25000, mhi_cntrl->timeout_ms);
 		if (ret) {
 			dev_err(dev, "Device failed to exit MHI Reset state\n");
+			mhi_log_error_regs(mhi_cntrl, "sys_err_reset_timeout",
+					   true);
 			write_lock_irq(&mhi_cntrl->pm_lock);
 			cur_state = mhi_tryset_pm_state(mhi_cntrl,
 							MHI_PM_SYS_ERR_FAIL);
@@ -1031,6 +1034,7 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
 			mhi_state_str(mhi_cntrl->dev_state),
 			to_mhi_pm_state_str(mhi_cntrl->pm_state));
+		mhi_log_error_regs(mhi_cntrl, "pm_resume_m0_timeout", true);
 		return -EIO;
 	}
 

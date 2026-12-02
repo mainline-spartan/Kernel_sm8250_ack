@@ -187,6 +187,95 @@ void mhi_soc_reset(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_soc_reset);
 
+static u32 mhi_read_reg_safe(struct mhi_controller *mhi_cntrl,
+			     void __iomem *base, u32 offset)
+{
+	u32 val = 0;
+
+	if (mhi_read_reg(mhi_cntrl, base, offset, &val))
+		return U32_MAX;
+
+	return val;
+}
+
+void mhi_log_error_regs(struct mhi_controller *mhi_cntrl, const char *source,
+			bool read_mmio)
+{
+	struct device *dev;
+	u32 mhictrl = 0, mhistatus = 0;
+	u32 bhi_ee = 0, bhi_status = 0;
+	u32 errcode = 0, errdbg1 = 0, errdbg2 = 0, errdbg3 = 0;
+	u32 txvec = 0, rxvec = 0;
+	bool mmio_ok = false;
+
+	if (!mhi_cntrl)
+		return;
+
+	dev = mhi_cntrl->mhi_dev ? &mhi_cntrl->mhi_dev->dev : mhi_cntrl->cntrl_dev;
+	if (!dev)
+		return;
+
+	if (read_mmio && mhi_cntrl->regs &&
+	    MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {
+		if (!mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHISTATUS, &mhistatus) &&
+		    mhistatus != U32_MAX) {
+			mmio_ok = true;
+			mhictrl = mhi_read_reg_safe(mhi_cntrl, mhi_cntrl->regs,
+						    MHICTRL);
+			if (mhi_cntrl->bhi) {
+				bhi_ee = mhi_read_reg_safe(mhi_cntrl,
+							   mhi_cntrl->bhi,
+							   BHI_EXECENV);
+				bhi_status = mhi_read_reg_safe(mhi_cntrl,
+							       mhi_cntrl->bhi,
+							       BHI_STATUS);
+				errcode = mhi_read_reg_safe(mhi_cntrl,
+							    mhi_cntrl->bhi,
+							    BHI_ERRCODE);
+				errdbg1 = mhi_read_reg_safe(mhi_cntrl,
+							    mhi_cntrl->bhi,
+							    BHI_ERRDBG1);
+				errdbg2 = mhi_read_reg_safe(mhi_cntrl,
+							    mhi_cntrl->bhi,
+							    BHI_ERRDBG2);
+				errdbg3 = mhi_read_reg_safe(mhi_cntrl,
+							    mhi_cntrl->bhi,
+							    BHI_ERRDBG3);
+			}
+			if (mhi_cntrl->bhie) {
+				txvec = mhi_read_reg_safe(mhi_cntrl,
+							  mhi_cntrl->bhie,
+							  BHIE_TXVECSTATUS_OFFS);
+				rxvec = mhi_read_reg_safe(mhi_cntrl,
+							  mhi_cntrl->bhie,
+							  BHIE_RXVECSTATUS_OFFS);
+			}
+		}
+	}
+
+	if (mmio_ok) {
+		dev_err(dev,
+			"Error Fatal Detect (%s): pm=%s dev=%s ee=%s M0=%u M2=%u M3=%u MHICTRL=0x%08x MHISTATUS=0x%08x BHI_EE=0x%x BHI_STATUS=0x%08x BHI_ERR=0x%08x DBG=[0x%08x 0x%08x 0x%08x] BHIE_TXVEC=0x%08x BHIE_RXVEC=0x%08x\n",
+			source ? source : "unknown",
+			to_mhi_pm_state_str(mhi_cntrl->pm_state),
+			mhi_state_str(mhi_cntrl->dev_state),
+			TO_MHI_EXEC_STR(mhi_cntrl->ee),
+			mhi_cntrl->M0, mhi_cntrl->M2, mhi_cntrl->M3,
+			mhictrl, mhistatus, bhi_ee, bhi_status,
+			errcode, errdbg1, errdbg2, errdbg3, txvec, rxvec);
+	} else {
+		dev_err(dev,
+			"Error Fatal Detect (%s): pm=%s dev=%s ee=%s M0=%u M2=%u M3=%u mmio=%s\n",
+			source ? source : "unknown",
+			to_mhi_pm_state_str(mhi_cntrl->pm_state),
+			mhi_state_str(mhi_cntrl->dev_state),
+			TO_MHI_EXEC_STR(mhi_cntrl->ee),
+			mhi_cntrl->M0, mhi_cntrl->M2, mhi_cntrl->M3,
+			read_mmio ? "unreachable" : "skipped");
+	}
+}
+EXPORT_SYMBOL_GPL(mhi_log_error_regs);
+
 int mhi_map_single_no_bb(struct mhi_controller *mhi_cntrl,
 			 struct mhi_buf_info *buf_info)
 {
@@ -517,6 +606,7 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
 
 	switch (ee) {
 	case MHI_EE_RDDM:
+		mhi_log_error_regs(mhi_cntrl, "intvec_rddm", true);
 		/* proceed if power down is not already in progress */
 		if (mhi_cntrl->rddm_image && mhi_is_active(mhi_cntrl)) {
 			mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_EE_RDDM);
@@ -528,12 +618,14 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
 	case MHI_EE_PBL:
 	case MHI_EE_EDL:
 	case MHI_EE_PTHRU:
+		mhi_log_error_regs(mhi_cntrl, "intvec_fatal_ee", true);
 		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_FATAL_ERROR);
 		mhi_cntrl->ee = ee;
 		wake_up_all(&mhi_cntrl->state_event);
 		mhi_pm_sys_err_handler(mhi_cntrl);
 		break;
 	default:
+		mhi_log_error_regs(mhi_cntrl, "intvec_sys_err", true);
 		wake_up_all(&mhi_cntrl->state_event);
 		mhi_pm_sys_err_handler(mhi_cntrl);
 		break;
@@ -885,8 +977,12 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
 				pm_state = mhi_tryset_pm_state(mhi_cntrl,
 							MHI_PM_SYS_ERR_DETECT);
 				write_unlock_irq(&mhi_cntrl->pm_lock);
-				if (pm_state == MHI_PM_SYS_ERR_DETECT)
+				if (pm_state == MHI_PM_SYS_ERR_DETECT) {
+					mhi_log_error_regs(mhi_cntrl,
+							   "ev_ring_sys_err",
+							   true);
 					mhi_pm_sys_err_handler(mhi_cntrl);
+				}
 				break;
 			}
 			default:
@@ -1104,8 +1200,10 @@ void mhi_ctrl_ev_task(unsigned long data)
 						       MHI_PM_SYS_ERR_DETECT);
 		}
 		write_unlock_irq(&mhi_cntrl->pm_lock);
-		if (pm_state == MHI_PM_SYS_ERR_DETECT)
+		if (pm_state == MHI_PM_SYS_ERR_DETECT) {
+			mhi_log_error_regs(mhi_cntrl, "ctrl_ev_sys_err", true);
 			mhi_pm_sys_err_handler(mhi_cntrl);
+		}
 	}
 }
 

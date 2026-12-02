@@ -803,4 +803,13 @@ bool mhi_queue_is_full(struct mhi_device *mhi_dev, enum dma_data_direction dir);
  */
 int mhi_get_channel_doorbell_offset(struct mhi_controller *mhi_cntrl, u32 *chdb_offset);
 
+/**
+ * mhi_log_error_regs - Log MHI/BHI/BHIe error state without identifying data
+ * @mhi_cntrl: MHI controller
+ * @source: Short identifier for the failure detection site
+ * @read_mmio: True if BAR/MMIO register reads are safe (link is up)
+ */
+void mhi_log_error_regs(struct mhi_controller *mhi_cntrl, const char *source,
+			bool read_mmio);
+
 #endif /* _MHI_H_ */
