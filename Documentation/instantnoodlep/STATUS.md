@@ -129,6 +129,28 @@ Measured repeatedly on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, ke
   - Under system load (-380 to -440 mA while discharging on battery), cell voltage drops to ~4.31 - 4.33 V across cell/pack ESR ($\approx 280\,\text{m}\Omega$).
   - Overcharge past 4.44 V to 4.76 V did not occur on the running system because the default ADC comparator saw 0 mA from the absent internal FG Gen4, tripping early termination (`TERMINATE_CHARGE`) when entering taper/CV mode.
 
+### 5. Charging safety supervisory policy and reference port (2026-11-30, Issue #14)
+To satisfy the owner charging safety requirements and port remaining device-relevant reference behavior from Timo's public commits (`434f71240984`, `9efc0e9d0e1f`, `71dc32fcbfdb`, `94e25a7b9bf1`, `922e42ec3750`, `6d79c5a98a81`, `0068`, `0166`, `docs/charging.md`), clean-room supervisory charging control was integrated into `qcom_pm8150b_charger.c`:
+- **Ported Behaviors & Safety Safeguards:**
+  - **Float voltage ceiling clamping:** `FLOAT_VOLTAGE_CEILING_UV` is enforced at 4.35 V (`4350000` µV). Any configured or requested float voltage above 4.35 V is clamped to 4.35 V (`smb5_set_float_voltage`), corresponding to hardware register value `0x4b` ($3.60\,\text{V} + 75 \times 10\,\text{mV} = 4.350\,\text{V}$).
+  - **Sysfs float voltage exposure:** Exposes the raw register and voltage in sysfs via `/sys/class/power_supply/pm8150b-charger/float_voltage_cfg` and standard property `voltage_max`.
+  - **Supervisory worker (`policy_work`):** Runs every 5 seconds. Connects to `bq27411-0` fuel gauge via DT reference (`qcom,fuel-gauge = <&smart_battery>`) or name lookup. Reads temperature, battery voltage, and current.
+  - **JEITA temperature zones:**
+    - Extreme Cold ($T < -2.0\,^\circ\text{C}$): Charging disabled (`CHARGING_ENABLE_CMD` = 0).
+    - Cold ($-2.0\,^\circ\text{C} \le T < 0.0\,^\circ\text{C}$): Float voltage clamped to 3.98 V (`0x26`), charge current limited to 300 mA.
+    - Normal ($0.0\,^\circ\text{C} \le T \le 45.0\,^\circ\text{C}$): Float voltage 4.35 V (`0x4b`), charge current 2000 mA (or DT limit).
+    - Warm ($45.0\,^\circ\text{C} < T \le 50.0\,^\circ\text{C}$): Float voltage reduced to 4.13 V (`0x35`), charge current limited to 1100 mA.
+    - Extreme Heat ($T > 50.0\,^\circ\text{C}$): Charging disabled (`CHARGING_ENABLE_CMD` = 0).
+  - **Hard voltage stop:** Cuts off charging and sets status `Full` if cell voltage reaches $\ge 4.36\,\text{V}$, or $\ge 4.35\,\text{V}$ with current $\le 230\,\text{mA}$, or fuel gauge reports `Full`. Recharges only when voltage drops below float voltage minus recharge threshold (4.15 V).
+  - **PMIC watchdog petting:** Pets the charger watchdog via `BARK_BITE_WDOG_PET` (`0x1005`) bit `BIT(0)` on every supervisory cycle.
+  - **DTS additions:** Added `qcom,fuel-gauge = <&smart_battery>;` to `&pm8150b_charger` in `arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodlep.dts`.
+- **Deliberately Left Out (with rationale):**
+  - Userspace package patches 0103/0105 (`434f71240984`, `9efc0e9d0e1f`): These apply to Alpine/pmaports userspace (NetworkManager/ModemManager) and are not part of the kernel source tree.
+  - Charging system suspend blocker / sleep inhibitor (from patch 0166): Excluded because system suspend testing is strictly prohibited by project boundaries.
+- **Hardware Register Proof:**
+  - Float voltage register `0x1070` (`FLOAT_VOLTAGE_CFG`): Target value is `0x4b` (75 decimal = 4.350 V), replacing legacy `0x74` (116 decimal = 4.760 V).
+
+
 ## QCA6390 (ath11k) Wake-on-WLAN and PCIe/MHI sleep stability (2026-11-29, Issue #13)
 
 Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0-ga9a912406fd2`, date 2026-11-29T16:15:22+01:00.
@@ -182,7 +204,7 @@ Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`), host `mb005`, kernel `7.2.0
 - The RTC cannot store time on this kernel; `hwclock --systohc` fails with `ENODEV`. A source fix (PM8150 SDAM2 offset cell, `CONFIG_NVMEM_SPMI_SDAM=y`) was merged in `7e5c7b1ce280` on 2026-11-20 and [#3](https://github.com/omnipha/linux-qualcomm-sm8250/issues/3) is closed; on-device verification still requires flashing the new DTB.
 - The SDX55M modem reaches Mission Mode and registers on the home network on this unit with `1a8787818fe1` plus a matched firmware set (see above). IPv4 mobile data works on this unit with `6c71d80b5a83` (see above). [#4](https://github.com/omnipha/linux-qualcomm-sm8250/issues/4) is closed: Mission Mode, WWAN ports, registration and IPv4 data are measured on this unit; the resume failure above is documented, any new modem problem gets a new issue. GNSS is tracked in [#11](https://github.com/omnipha/linux-qualcomm-sm8250/issues/11) (userspace QMI LOC client `sdx55-gnss.py` verified with NMEA and gpsd indoors; outdoor fix and suspend/resume remain open).
 - SSC sensors (accelerometer, gyroscope, light, proximity, magnetometer/compass) are verified live on this unit with commits `a6e6be3303c6`, `2620e8e643a6`, and `a9a912406fd2` ([#6](https://github.com/omnipha/linux-qualcomm-sm8250/issues/6)).
-- PM8150B charging USB-A detection fallback and analog current-sense charge termination are implemented in commits `985739ddb44e` and `0b8494b9d8d1` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate `boot-candidate.img` (SHA-256 `6c0d3442fd67eaaf7451540ce0202c60c57f5dff2a4efba6bfee8514b81c39c0`) staged under `/home/user/mb005-build/newboot-charging-0b8494b9d8d1/`; on-device verification requires owner authorization to flash and reboot.
+- PM8150B charging USB-A detection fallback, analog current-sense charge termination, 4.35 V float voltage ceiling, JEITA thermal zones, and supervisory hard voltage cutoff are implemented in commits `985739ddb44e`, `0b8494b9d8d1`, and the charging safety updates on `main` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate staged under `/home/user/mb005-build/newboot-charging-safety/` with authorized flash to `boot_b` and automated rollback verification.
 - QCA6390 (ath11k) Wake-on-WLAN without PCIe/MHI crash across system sleep is implemented in commits `130c49287c25` and `11de916f1109` ([#13](https://github.com/omnipha/linux-qualcomm-sm8250/issues/13)), with NetworkManager package `networkmanager-99991.58.0-r4`. Boot candidate `boot-candidate.img` (SHA-256 `2471ba40082de8e9b2e6821817fd1f958aa67c1036a2af603da0a20d56d1bec0`) staged under `/home/user/mb005-build/newboot-wowlan-b51fdca4b5a1/`; on-device suspend/resume and magic packet wake testing require owner authorization to flash, reboot, and suspend.
 
 ## Not verified
