@@ -256,6 +256,61 @@ Live execution requires owner authorization to flash and reboot `mb005`:
   - Modules staged: `/home/user/mb005-build/newboot-sdx55-diag-a01a3d67b46e/modinstall/lib/modules/7.2.0-ga01a3d67b46e/`
 - **Recovery path:** Device runs on `boot_b`. Fallback is `boot_a` (`fastboot --set-active=a && fastboot reboot`), with `boot_b` backup at `/home/user/mb005-build/device-backups/2026-11-24.boot-b-before-rmnet.img`. Flashing and reboot require owner authorization.
 
+## Linux 7.3.9 clean build and staged boot image (2026-12-17, Issue #17 — unbooted)
+
+**Status: STAGED ONLY — NOT FLASHED AND NOT BOOT-TESTED ON HARDWARE.**
+No partition was modified, no slot was switched, and no reboot was performed. The hardware unit remains on its existing `7.2.0` boot slots (`boot_b` active, `boot_a` untouched fallback). Do not treat Linux `7.3.9` as boot-tested until an authorized flash and cold boot succeed.
+
+### 1. Build provenance and outputs
+
+- **Source commit:** [`95e147218ca1`](https://github.com/omnipha/linux-qualcomm-sm8250/commit/95e147218ca1) (`main`, 67-commit port of `linux-7.2` onto upstream `v7.3.9`, [#16](https://github.com/omnipha/linux-qualcomm-sm8250/issues/16))
+- **Kernel release:** `7.3.9-g95e147218ca1`
+- **Toolchain:** Alpine `clang` 23.1.5 (`ARCH=arm64 LLVM=1`)
+- **Config:** `arch/arm64/configs/omnipha_sm8250_defconfig` (SHA-256 `cfe2e307c1de46ad689ecba1b951e42639f87c4dc7985681e491dd2f988fdcd6`; generated `out/.config` SHA-256 `74704d7b151bb73a1a041ec3ee5f433bd101886bbd9d73b9aac96c0728cbf56f`)
+- **Built targets:** `out/arch/arm64/boot/Image` (46,887,424 bytes, SHA-256 `07985d47ba0f45e5e430b8b5603cb010f9c06c7fb8a83fc3a7f35c8dcb46ac54`), `Image.gz`, all 15 `sm8250-*.dtb` device trees, and 619 `.ko.zst` kernel modules.
+
+### 2. Staged artifacts and checksums
+
+Staging directory: `/home/user/mb005-build/newboot-7.3.9-g95e147218ca1/` (`SHA256SUMS` verified with `sha256sum -c`; `boot-candidate.img` verified by `unpackbootimg` + `cmp` on kernel, ramdisk, and DTB):
+
+- `Image.gz`: 15,466,689 bytes, SHA-256 `28d68c3e59bb461854495fc3a08a0897b7ac0000bea06a3fea21fe1a470c6675`
+- `sm8250-oneplus-instantnoodlep.dtb`: 144,763 bytes, SHA-256 `b38d696b69b063e333b18eea4e8f1a446698681b248f3167032c36c18a3ba44c`
+- `initramfs-deferred-mhi.zst`: 28,236,763 bytes, SHA-256 `1b6d7872fbfcfc17666b289f9de7682bda6a0dc1719ea9b210b82fe9d12b5cfb` (stock `boot_b` ramdisk layout with only `usr/lib/modules/7.3.9-g95e147218ca1` swapped in for the 14 early-boot `.ko.zst` modules and `depmod` run)
+- `boot-candidate.img`: 43,859,968 bytes (10,708 x 4096-byte pages; header version 2, hashtype `sha1`, `pagesize=4096`, `base=0x00000000`, `kernel_offset=0x00008000`, `ramdisk_offset=0x01000000`, `second_offset=0x00000000`, `tags_offset=0x00000100`, `dtb_offset=0x01f00000`), SHA-256 `2d041025a830a2b73dfaec3673147eb5a4234b0074eaaea9008379c866151f5c`
+- **Modules staged:** `/home/user/mb005-build/newboot-7.3.9-g95e147218ca1/modinstall/lib/modules/7.3.9-g95e147218ca1/` (619 `.ko.zst` modules)
+
+### 3. Module and firmware prerequisites
+
+Before booting `7.3.9-g95e147218ca1`:
+1. **Rootfs modules:** Copy `modinstall/lib/modules/7.3.9-g95e147218ca1` to `/lib/modules/7.3.9-g95e147218ca1` on the target root filesystem and run `depmod -a 7.3.9-g95e147218ca1` (required for `qcom-pon`, `rmnet`, `mhi` / `mhi_pci_generic` / `mhi_sahara`, `ath11k_pci`, camera modules, and autoloading; `/etc/modules-load.d/rmnet.conf` loads `rmnet`).
+2. **SDX55M modem firmware staging:** Firmware staging is kernel-release-specific under `/lib/firmware/updates/7.3.9-g95e147218ca1/qcom/sdx55m/` (all 17 entries of `sdx55_image_table[]` in `drivers/bus/mhi/host/sahara.c`: 13 images from the booted `modem_<slot>` partition + 4 private device inputs). Run `sh Documentation/instantnoodlep/sdx55-stage.sh stage` once running `7.3.9-g95e147218ca1` (and reboot once), or pre-stage under `/lib/firmware/updates/7.3.9-g95e147218ca1/qcom/sdx55m/`; without matching release staging, the modem stays offline with QMI error 52 (`DeviceNotReady`).
+3. **Device firmware and userspace daemons:** Existing rootfs prerequisites remain required: `a650_zap.mbn`, `adsp`/`cdsp`/`slpi` DSP firmware (`firmware-oneplus-instantnoodlep-*`), `hexagonrpcd-sdsp.service` + `80-hexagonrpcd.rules` + `80-iio-sensor-proxy.rules`, `80-sdx55-pm.rules`, `sdx55-rfsd` / `sdx55-sim` / `sdx55-modem-health` (`81-sdx55-modem-health.rules`, `sdx55-modem-health.service`), and patched `ModemManager` (`r8`).
+
+### 4. Clean rebuild steps
+
+```sh
+make ARCH=arm64 LLVM=1 mrproper
+rm -rf out
+make O=out ARCH=arm64 LLVM=1 omnipha_sm8250_defconfig
+make O=out ARCH=arm64 LLVM=1 -j$(nproc) Image.gz dtbs modules
+make O=out ARCH=arm64 LLVM=1 INSTALL_MOD_PATH=<staging>/modinstall modules_install
+```
+
+Note: `omnipha_sm8250_defconfig` sets `CONFIG_EFI_ZBOOT=y`, so default `make` builds `vmlinuz.efi`; pass `Image.gz dtbs modules` explicitly to generate `out/arch/arm64/boot/Image.gz` alongside `Image`, all 15 `sm8250-*.dtb` files, and the modules. Then swap the 14 early-boot `.ko.zst` modules into the unpacked `boot_b` ramdisk, run `depmod -b <rd>/usr -a 7.3.9-g95e147218ca1`, pack `initramfs-deferred-mhi.zst`, and pack `boot-candidate.img` with `mkbootimg-osm0sis` as documented in [BOOTIMAGE.md](BOOTIMAGE.md).
+
+### 5. Backup, readback, and rollback path (when authorized)
+
+1. **Preserve slots and back up `boot_b` first:**
+   `dd if=/dev/disk/by-partlabel/boot_b of=boot_b-before-7.3.9.img bs=4M && sha256sum boot_b-before-7.3.9.img`
+   Keep `boot_a` untouched as the cold fallback slot (`7.2.0`). Prior `boot_b` backup is also retained at `/home/user/mb005-build/device-backups/2026-12-04.boot-b-before-sdx55-diag.img`.
+2. **Flash `boot_b` and verify exact readback (43,859,968 bytes = 10,708 x 4096-byte pages):**
+   ```sh
+   dd if=boot-candidate.img of=/dev/disk/by-partlabel/boot_b bs=4M conv=fsync
+   dd if=/dev/disk/by-partlabel/boot_b bs=4096 count=10708 | sha256sum
+   ```
+   The readback SHA-256 must match `2d041025a830a2b73dfaec3673147eb5a4234b0074eaaea9008379c866151f5c`.
+3. **Rollback:** Switch active slot to `a` (`fastboot --set-active=a && fastboot reboot`), or reflash the pre-7.3.9 `boot_b` backup (`fastboot flash boot_b boot_b-before-7.3.9.img`). If release-specific modem firmware was staged, remove `/lib/firmware/updates/7.3.9-g95e147218ca1/qcom/sdx55m/`.
+
 ## Known open issues
 
 - GPU devfreq thermal cooling was disabled in the kernel config; a source fix (`CONFIG_DEVFREQ_THERMAL=y`) was merged in `8cd047b96e1e` on 2026-11-21 and [#1](https://github.com/omnipha/linux-qualcomm-sm8250/issues/1) is closed; on-device verification still requires flashing the new kernel.
@@ -266,8 +321,10 @@ Live execution requires owner authorization to flash and reboot `mb005`:
 - PM8150B charging USB-A detection fallback, analog current-sense charge termination, 4.35 V float voltage ceiling, JEITA thermal zones, and supervisory hard voltage cutoff are implemented in commits `985739ddb44e`, `0b8494b9d8d1`, and the charging safety updates on `main` ([#14](https://github.com/omnipha/linux-qualcomm-sm8250/issues/14)). Boot candidate staged under `/home/user/mb005-build/newboot-charging-safety/` with authorized flash to `boot_b` and automated rollback verification.
 - QCA6390 (ath11k) Wake-on-WLAN without PCIe/MHI crash across system sleep is implemented in commits `130c49287c25` and `11de916f1109` ([#13](https://github.com/omnipha/linux-qualcomm-sm8250/issues/13)), with NetworkManager package `networkmanager-99991.58.0-r4`. Boot candidate `boot-candidate.img` (SHA-256 `2471ba40082de8e9b2e6821817fd1f958aa67c1036a2af603da0a20d56d1bec0`) staged under `/home/user/mb005-build/newboot-wowlan-b51fdca4b5a1/`; on-device suspend/resume and magic packet wake testing require owner authorization to flash, reboot, and suspend.
 - SDX55M spontaneous death (`Device died`, `Recovery failed: -25`) diagnostics, runtime-selectable link-recovery variants, and `sdx55-modem-health` userspace reporter are implemented in commits `1ba19fcbc95a` and `a01a3d67b46e` ([#15](https://github.com/omnipha/linux-qualcomm-sm8250/issues/15)), with boot candidate staged under `/home/user/mb005-build/newboot-sdx55-diag-a01a3d67b46e/`; `pcie_aspm=off` soak and link-recovery testing require owner authorization to flash and reboot.
+- Linux `7.3.9-g95e147218ca1` clean LLVM build and boot image `boot-candidate.img` (SHA-256 `2d041025a830a2b73dfaec3673147eb5a4234b0074eaaea9008379c866151f5c`) are staged under `/home/user/mb005-build/newboot-7.3.9-g95e147218ca1/` ([#17](https://github.com/omnipha/linux-qualcomm-sm8250/issues/17)); **unbooted** on hardware pending owner authorization to flash and reboot.
 
 ## Not verified
 
+- Linux `7.3.9` port ([#16](https://github.com/omnipha/linux-qualcomm-sm8250/issues/16) / [#17](https://github.com/omnipha/linux-qualcomm-sm8250/issues/17)): clean build and `boot-candidate.img` staged only; not flashed and not boot-tested on hardware.
 - Camera hardware (IMX689, IMX586, IMX471, S5K3M5, GC5035 and focus actuators) is present in the device tree and its drivers are built, but capture, camera GUI and image quality are not verified; a device tree and a compiled driver are not proof of a working camera.
 - Suspend/resume, SMS, calls and NFC are unverified. Mobile data is verified for IPv4 on one unit only. GNSS has indoor NMEA reception verified, but no outdoor fix.
