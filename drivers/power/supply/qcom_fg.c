@@ -214,7 +214,7 @@ static bool qcom_fg_sram_check_access(struct qcom_fg_chip *chip)
 
 /**
  * @brief qcom_fg_sram_request_access() - Request access to SRAM and wait for it
- *
+ * 
  * @param chip Pointer to chip
  * @return int 0 on success, negative errno on error
  */

@@ -875,8 +875,8 @@
 
 		fastrpc_mem: fastrpc {
 			compatible = "shared-dma-pool";
-			alloc-ranges = <0x0 0x80000000 0x0 0x78000000>;
-			alignment = <0x0 0x400000>;
+			alloc-ranges = <0x80000000 0x78000000>;
+			alignment = <0x400000>;
 			reusable;
 		};
 	};

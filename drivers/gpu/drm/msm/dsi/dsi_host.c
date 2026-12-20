@@ -1726,6 +1726,8 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 		msm_host->dsc = dsi->dsc;
 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
+		else if (dsi->dsc_slice_per_pkt)
+			msm_host->dsc_slice_per_pkt = dsi->dsc_slice_per_pkt;
 		else
 			msm_host->dsc_slice_per_pkt = 1;
 	}

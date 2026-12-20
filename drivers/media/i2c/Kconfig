@@ -299,6 +299,20 @@ config VIDEO_IMX471
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
 
+config VIDEO_IMX678
+	tristate "Sony IMX678 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX678 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx678.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx471.
+
 config VIDEO_IMX586
 	tristate "Sony IMX586 sensor support"
 	select V4L2_CCI_I2C
@@ -318,17 +332,6 @@ config VIDEO_GC5035
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc5035.
-
-config VIDEO_IMX678
-	tristate "Sony IMX678 sensor support"
-	depends on GPIOLIB
-	select V4L2_CCI_I2C
-	help
-	  This is a Video4Linux2 sensor driver for the Sony
-	  IMX678 camera.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called imx678.
 
 config VIDEO_IMX689
 	tristate "Sony IMX689 sensor support"

@@ -1330,13 +1330,13 @@
 		output-low;
 	};
 
-	aw_irq_gpio_default: aw-irq-gpio-default-state {
-		pins = "gpio118";
-		function = "gpio";
-		drive-strength = <2>;
-		input-enable;
-		bias-pull-up;
-	};
+ 	aw_irq_gpio_default: aw-irq-gpio-default-state {
+ 		pins = "gpio118";
+ 		function = "gpio";
+ 		drive-strength = <2>;
+ 		input-enable;
+ 		bias-pull-up;
+ 	};
 
 	panel_reset_default: panel-reset-default-state {
 		pins = "gpio75";

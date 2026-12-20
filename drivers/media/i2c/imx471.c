@@ -1,163 +1,122 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * imx471.c - imx471 sensor driver
+ * Sony IMX471 image sensor driver
  *
- * Copyright (C) 2025 Intel Corporation
- * Copyright (C) 2026 Kate Hsuan <hpa@redhat.com>
+ * The register settings are taken from the camera module data of the
+ * OnePlus 8 Pro, which uses the IMX471 as front camera with a 19.2 MHz
+ * MCLK and four CSI-2 D-PHY data lanes.
  */
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/units.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
-#include <media/v4l2-subdev.h>
+#include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 
-#define IMX471_REG_MODE_SELECT			CCI_REG8(0x0100)
-#define IMX471_MODE_STANDBY			0x00
-#define IMX471_MODE_STREAMING			0x01
+#define IMX471_MCLK_FREQ		(19200 * HZ_PER_KHZ)
+#define IMX471_DATA_LANES		4
 
-/* Chip ID */
-#define IMX471_REG_CHIP_ID			CCI_REG16(0x0016)
-#define IMX471_CHIP_ID				0x0471
+#define IMX471_REG_CHIP_ID		CCI_REG16(0x0016)
+#define IMX471_CHIP_ID			0x0471
 
-/* V_TIMING internal */
-#define IMX471_REG_FLL				CCI_REG16(0x0340)
-#define IMX471_FLL_MAX				0xffff
+#define IMX471_REG_MODE_SELECT		CCI_REG8(0x0100)
+#define IMX471_MODE_STANDBY		0x00
+#define IMX471_MODE_STREAMING		0x01
 
-/* Exposure control */
-#define IMX471_REG_EXPOSURE			CCI_REG16(0x0202)
-#define IMX471_EXPOSURE_MIN			1
-#define IMX471_EXPOSURE_STEP			1
-#define IMX471_EXPOSURE_DEFAULT			1270
+#define IMX471_REG_EXPOSURE		CCI_REG16(0x0202)
+#define IMX471_EXPOSURE_MIN		4
+#define IMX471_EXPOSURE_STEP		1
+#define IMX471_EXPOSURE_MARGIN		10
+#define IMX471_EXPOSURE_DEFAULT		1000
 
-/* Default exposure margin */
-#define IMX471_EXPOSURE_MARGIN			18
+/* Analogue gain = 1024 / (1024 - code), up to 16x */
+#define IMX471_REG_AGAIN		CCI_REG16(0x0204)
+#define IMX471_AGAIN_MIN		0
+#define IMX471_AGAIN_MAX		960
+#define IMX471_AGAIN_STEP		1
+#define IMX471_AGAIN_DEFAULT		0
 
-/* Analog gain control */
-#define IMX471_REG_ANALOG_GAIN			CCI_REG16(0x0204)
-#define IMX471_ANA_GAIN_MIN			0
-#define IMX471_ANA_GAIN_MAX			800
-#define IMX471_ANA_GAIN_STEP			1
-#define IMX471_ANA_GAIN_DEFAULT			0
+#define IMX471_REG_VTS			CCI_REG16(0x0340)
+#define IMX471_VTS_MAX			0xffff
 
-/* Digital gain control */
-#define IMX471_REG_DPGA_USE_GLOBAL_GAIN		CCI_REG16(0x3ff9)
-#define IMX471_REG_DIG_GAIN_GLOBAL		CCI_REG16(0x020e)
-#define IMX471_DGTL_GAIN_MIN			256
-#define IMX471_DGTL_GAIN_MAX			4095
-#define IMX471_DGTL_GAIN_STEP			1
-#define IMX471_DGTL_GAIN_DEFAULT		256
+#define IMX471_REG_TEST_PATTERN		CCI_REG16(0x0600)
 
-/* HFLIP and VFLIP control */
-#define IMX471_REG_ORIENTATION			CCI_REG8(0x0101)
+#define IMX471_NATIVE_WIDTH		4656
+#define IMX471_NATIVE_HEIGHT		3496
 
-/* Test Pattern Control */
-#define IMX471_REG_TEST_PATTERN			CCI_REG8(0x0600)
+#define to_imx471(_sd)			container_of(_sd, struct imx471, sd)
 
-/* default link frequency and external clock */
-#define IMX471_LINK_FREQ_DEFAULT		200000000LL
-#define IMX471_EXT_CLK				19200000
+static const s64 imx471_link_freq_menu[] = {
+	748800000,
+	400000000,
+};
 
-/* PLL */
-#define IMX471_REG_VTPXCK_DIV			CCI_REG8(0x0301)
-#define IMX471_REG_VTSYCK_DIV			CCI_REG8(0x0303)
-#define IMX471_REG_PREPLLCK_VT_DIV		CCI_REG8(0x0305)
-#define IMX471_REG_PLL_VT_MPY			CCI_REG16(0x0306)
-#define IMX471_REG_OPPXCK_DIV			CCI_REG8(0x0309)
-#define IMX471_REG_OPSYCK_DIV			CCI_REG8(0x030b)
-#define IMX471_REG_PLL_MULT_DRIV		CCI_REG8(0x0310)
-#define IMX471_PLL_SINGLE			0
-#define IMX471_PLL_DUAL				1
-
-/* IMX471 native and active pixel array size */
-#define IMX471_NATIVE_WIDTH			4672
-#define IMX471_NATIVE_HEIGHT			3512
-#define IMX471_PIXEL_ARRAY_LEFT			8
-#define IMX471_PIXEL_ARRAY_TOP			8
-#define IMX471_PIXEL_ARRAY_WIDTH		4656
-#define IMX471_PIXEL_ARRAY_HEIGHT		3496
-
-#define IMX471_REG_EXCK_FREQ			CCI_REG16(0x0136)
-
-#define IMX471_REG_CSI_DATA_FORMAT		CCI_REG16(0x0112)
-#define IMX471_CSI_DATA_FORMAT_RAW10		0x0a0a
-
-#define IMX471_REG_CSI_LANE_MODE		CCI_REG8(0x0114)
-#define IMX471_CSI_2_LANE_MODE			1
-#define IMX471_CSI_4_LANE_MODE			3
-
-#define IMX471_REG_X_ADD_STA			CCI_REG16(0x0344)
-#define IMX471_REG_Y_ADD_STA			CCI_REG16(0x0346)
-#define IMX471_REG_X_ADD_END			CCI_REG16(0x0348)
-#define IMX471_REG_Y_ADD_END			CCI_REG16(0x034a)
-#define IMX471_REG_X_OUTPUT_SIZE		CCI_REG16(0x034c)
-#define IMX471_REG_Y_OUTPUT_SIZE		CCI_REG16(0x034e)
-#define IMX471_REG_X_EVEN_INC			CCI_REG8(0x0381)
-#define IMX471_REG_X_ODD_INC			CCI_REG8(0x0383)
-#define IMX471_REG_Y_EVEN_INC			CCI_REG8(0x0385)
-#define IMX471_REG_Y_ODD_INC			CCI_REG8(0x0387)
-
-#define IMX471_REG_DIG_CROP_X_OFFSET		CCI_REG16(0x0408)
-#define IMX471_REG_DIG_CROP_Y_OFFSET		CCI_REG16(0x040a)
-#define IMX471_REG_DIG_CROP_WIDTH		CCI_REG16(0x040c)
-#define IMX471_REG_DIG_CROP_HEIGHT		CCI_REG16(0x040e)
-
-/* Binning mode */
-#define IMX471_REG_BINNING_MODE			CCI_REG8(0x0900)
-#define IMX471_BINNING_NONE			0
-#define IMX471_BINNING_ENABLE			1
-#define IMX471_REG_BINNING_TYPE			CCI_REG8(0x0901)
-#define IMX471_REG_BINNING_WEIGHTING		CCI_REG8(0x0902)
-
-#define to_imx471(_sd) container_of_const(_sd, struct imx471, sd)
-
-static const char * const imx471_supply_name[] = {
-	"vana",
+struct imx471_reg_list {
+	const struct cci_reg_sequence *regs;
+	unsigned int num_regs;
 };
 
 struct imx471_mode {
-	u32 width;
-	u32 height;
+	u32 width;			/* Frame width in pixels */
+	u32 height;			/* Frame height in pixels */
+	u32 hts;			/* Horizontal timing size */
+	u32 vts;			/* Default vertical timing size */
+	u32 link_freq_index;		/* Index into imx471_link_freq_menu */
+	u64 pixel_rate;			/* Pixel rate matching hts and vts */
+	struct v4l2_rect crop;		/* Analogue crop rectangle */
 
-	/* V-timing */
-	u32 fll_def;
-	u32 fll_min;
-
-	/* H-timing */
-	u32 llp;
-
-	const struct cci_reg_sequence *default_mode_regs;
-	unsigned int default_mode_regs_length;
+	const struct imx471_reg_list reg_list;	/* Sensor register setting */
 };
 
+static const char * const imx471_test_pattern_menu[] = {
+	"Disabled",
+	"Solid colour",
+	"Colour bars",
+	"Fade to grey colour bars",
+	"PN9",
+};
+
+static const char * const imx471_supply_names[] = {
+	"avdd",		/* Analog power */
+	"dvdd",		/* Digital core power */
+	"dovdd",	/* Digital I/O power */
+};
+
+#define IMX471_NUM_SUPPLIES	ARRAY_SIZE(imx471_supply_names)
+
 struct imx471 {
+	struct device *dev;
+	struct regmap *regmap;
+	struct clk *mclk;
+	struct gpio_desc *reset_gpio;
+	struct regulator_bulk_data supplies[IMX471_NUM_SUPPLIES];
+
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 
 	struct v4l2_ctrl_handler ctrl_handler;
-	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *link_freq;
+	struct v4l2_ctrl *pixel_rate;
 	struct v4l2_ctrl *hblank;
-	struct v4l2_ctrl *vflip;
-	struct v4l2_ctrl *hflip;
+	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *exposure;
 
-	struct gpio_desc *reset_gpio;
-	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
-	struct clk *img_clk;
-
-	struct device *dev;
-	struct regmap *regmap;
+	const struct imx471_mode *mode;
 };
 
-static const struct cci_reg_sequence imx471_global_regs[] = {
-	{ IMX471_REG_EXCK_FREQ, 0x1333 },
-	{ CCI_REG8(0x3c7e), 0x08 },
-	{ CCI_REG8(0x3c7f), 0x05 },
+static const struct cci_reg_sequence imx471_init_regs[] = {
+	{ CCI_REG8(0x0136), 0x13 },
+	{ CCI_REG8(0x0137), 0x33 },
+	{ CCI_REG8(0x3c7e), 0x04 },
+	{ CCI_REG8(0x3c7f), 0x04 },
+	{ CCI_REG8(0x300a), 0x02 },
 	{ CCI_REG8(0x3e35), 0x00 },
 	{ CCI_REG8(0x3e36), 0x00 },
 	{ CCI_REG8(0x3e37), 0x00 },
@@ -190,9 +149,78 @@ static const struct cci_reg_sequence imx471_global_regs[] = {
 	{ CCI_REG8(0x5941), 0x2f },
 	{ CCI_REG8(0x5942), 0x00 },
 	{ CCI_REG8(0x5943), 0x85 },
+	{ CCI_REG8(0x5e12), 0x00 },
+	{ CCI_REG8(0x5e13), 0x23 },
+	{ CCI_REG8(0x5f06), 0x08 },
+	{ CCI_REG8(0x5f07), 0x81 },
+	{ CCI_REG8(0x5f0b), 0xeb },
+	{ CCI_REG8(0x5f0c), 0xae },
+	{ CCI_REG8(0x5f0d), 0x15 },
 	{ CCI_REG8(0x5f0e), 0x6e },
+	{ CCI_REG8(0x5f0f), 0x03 },
+	{ CCI_REG8(0x5f10), 0xa5 },
 	{ CCI_REG8(0x5f11), 0xc6 },
+	{ CCI_REG8(0x5f12), 0x92 },
+	{ CCI_REG8(0x5f13), 0xb9 },
+	{ CCI_REG8(0x5f14), 0x5e },
 	{ CCI_REG8(0x5f17), 0x5e },
+	{ CCI_REG8(0x5f18), 0xdc },
+	{ CCI_REG8(0x5f19), 0x23 },
+	{ CCI_REG8(0x5f1a), 0xdb },
+	{ CCI_REG8(0x5f1b), 0xc7 },
+	{ CCI_REG8(0x5f1c), 0x5b },
+	{ CCI_REG8(0x5f1d), 0x7e },
+	{ CCI_REG8(0x5f1e), 0x20 },
+	{ CCI_REG8(0x5f1f), 0x51 },
+	{ CCI_REG8(0x5f20), 0xa2 },
+	{ CCI_REG8(0x5f21), 0x46 },
+	{ CCI_REG8(0x5f22), 0x87 },
+	{ CCI_REG8(0x5f23), 0x2c },
+	{ CCI_REG8(0x5f24), 0x1d },
+	{ CCI_REG8(0x5f25), 0x10 },
+	{ CCI_REG8(0x5f26), 0x76 },
+	{ CCI_REG8(0x5f27), 0xa1 },
+	{ CCI_REG8(0x5f28), 0xc6 },
+	{ CCI_REG8(0x5f29), 0x07 },
+	{ CCI_REG8(0x5f2a), 0x1a },
+	{ CCI_REG8(0x5f2b), 0x1c },
+	{ CCI_REG8(0x5f2c), 0xa8 },
+	{ CCI_REG8(0x5f2d), 0x76 },
+	{ CCI_REG8(0x5f2e), 0x61 },
+	{ CCI_REG8(0x5f2f), 0xc6 },
+	{ CCI_REG8(0x5f30), 0x87 },
+	{ CCI_REG8(0x5f31), 0x2c },
+	{ CCI_REG8(0x5f32), 0x1d },
+	{ CCI_REG8(0x5f33), 0x10 },
+	{ CCI_REG8(0x5f34), 0x76 },
+	{ CCI_REG8(0x5f35), 0xa1 },
+	{ CCI_REG8(0x5f36), 0xc6 },
+	{ CCI_REG8(0x5f37), 0x07 },
+	{ CCI_REG8(0x5f38), 0x1a },
+	{ CCI_REG8(0x5f39), 0x1c },
+	{ CCI_REG8(0x5f3a), 0xa8 },
+	{ CCI_REG8(0x5f3b), 0x76 },
+	{ CCI_REG8(0x5f3c), 0xa1 },
+	{ CCI_REG8(0x5f3d), 0xc6 },
+	{ CCI_REG8(0x5f3e), 0x87 },
+	{ CCI_REG8(0x5f3f), 0x2c },
+	{ CCI_REG8(0x5f40), 0x1d },
+	{ CCI_REG8(0x5f41), 0x10 },
+	{ CCI_REG8(0x5f42), 0x76 },
+	{ CCI_REG8(0x5f43), 0xa1 },
+	{ CCI_REG8(0x5f44), 0xc6 },
+	{ CCI_REG8(0x5f45), 0x07 },
+	{ CCI_REG8(0x5f46), 0x2a },
+	{ CCI_REG8(0x5f47), 0x1d },
+	{ CCI_REG8(0x5f48), 0x08 },
+	{ CCI_REG8(0x5f49), 0x76 },
+	{ CCI_REG8(0x5f4a), 0x81 },
+	{ CCI_REG8(0x5f4b), 0xc0 },
+	{ CCI_REG8(0x5f75), 0x27 },
+	{ CCI_REG8(0x5f76), 0xee },
+	{ CCI_REG8(0x5f77), 0xee },
+	{ CCI_REG8(0x5f78), 0xee },
+	{ CCI_REG8(0x5f79), 0xe5 },
 	{ CCI_REG8(0x7990), 0x01 },
 	{ CCI_REG8(0x7993), 0x5d },
 	{ CCI_REG8(0x7994), 0x5d },
@@ -201,164 +229,252 @@ static const struct cci_reg_sequence imx471_global_regs[] = {
 	{ CCI_REG8(0x799d), 0x00 },
 	{ CCI_REG8(0x8169), 0x01 },
 	{ CCI_REG8(0x8359), 0x01 },
+	{ CCI_REG8(0x9300), 0x2a },
+	{ CCI_REG8(0x9301), 0x24 },
 	{ CCI_REG8(0x9302), 0x1e },
+	{ CCI_REG8(0x9304), 0x2c },
+	{ CCI_REG8(0x9305), 0x23 },
 	{ CCI_REG8(0x9306), 0x1f },
+	{ CCI_REG8(0x9308), 0x2d },
+	{ CCI_REG8(0x9309), 0x28 },
 	{ CCI_REG8(0x930a), 0x26 },
+	{ CCI_REG8(0x930c), 0x2e },
+	{ CCI_REG8(0x930d), 0x2c },
 	{ CCI_REG8(0x930e), 0x23 },
+	{ CCI_REG8(0x9310), 0x2e },
+	{ CCI_REG8(0x9311), 0x28 },
 	{ CCI_REG8(0x9312), 0x23 },
+	{ CCI_REG8(0x9314), 0x31 },
+	{ CCI_REG8(0x9315), 0x31 },
 	{ CCI_REG8(0x9316), 0x2c },
 	{ CCI_REG8(0x9317), 0x19 },
 	{ CCI_REG8(0xb046), 0x01 },
 	{ CCI_REG8(0xb048), 0x01 },
+	{ CCI_REG8(0xaa06), 0x3f },
+	{ CCI_REG8(0xaa07), 0x05 },
+	{ CCI_REG8(0xaa08), 0x04 },
+	{ CCI_REG8(0xaa12), 0x3f },
+	{ CCI_REG8(0xaa13), 0x04 },
+	{ CCI_REG8(0xaa14), 0x03 },
+	{ CCI_REG8(0xab55), 0x02 },
+	{ CCI_REG8(0xab57), 0x01 },
+	{ CCI_REG8(0xab59), 0x01 },
+	{ CCI_REG8(0xabb4), 0x00 },
+	{ CCI_REG8(0xabb5), 0x01 },
+	{ CCI_REG8(0xabb6), 0x00 },
+	{ CCI_REG8(0xabb7), 0x01 },
+	{ CCI_REG8(0xabb8), 0x00 },
+	{ CCI_REG8(0xabb9), 0x01 },
+	{ CCI_REG8(0x0101), 0x03 },
+	{ CCI_REG8(0x0106), 0x01 },
 };
 
-static const struct cci_reg_sequence mode_1928x1088_regs[] = {
-	{ IMX471_REG_CSI_DATA_FORMAT, IMX471_CSI_DATA_FORMAT_RAW10 },
-	{ IMX471_REG_CSI_LANE_MODE, IMX471_CSI_4_LANE_MODE },
-	{ IMX471_REG_X_ADD_STA, 8 },
-	{ IMX471_REG_Y_ADD_STA, 408 },
-	{ IMX471_REG_X_ADD_END, 4647 },
-	{ IMX471_REG_Y_ADD_END, 3051 },
-	{ IMX471_REG_X_EVEN_INC, 1 },
-	{ IMX471_REG_X_ODD_INC, 1 },
-	{ IMX471_REG_Y_EVEN_INC, 1 },
-	{ IMX471_REG_Y_ODD_INC, 1 },
-	{ IMX471_REG_BINNING_MODE, IMX471_BINNING_ENABLE },
-	{ IMX471_REG_BINNING_TYPE, 0x22 },
-	{ IMX471_REG_BINNING_WEIGHTING, 0x08 },
-	{ IMX471_REG_DIG_CROP_X_OFFSET, 208 },
-	{ IMX471_REG_DIG_CROP_Y_OFFSET, 108 },
-	{ IMX471_REG_DIG_CROP_WIDTH, 1928 },
-	{ IMX471_REG_DIG_CROP_HEIGHT, 1088 },
-	{ IMX471_REG_X_OUTPUT_SIZE, 1928 },
-	{ IMX471_REG_Y_OUTPUT_SIZE, 1088 },
-	{ IMX471_REG_VTPXCK_DIV, 0x06 },
-	{ IMX471_REG_VTSYCK_DIV, 0x02 },
-	{ IMX471_REG_PREPLLCK_VT_DIV, 0x02 },
-	{ IMX471_REG_PLL_VT_MPY, 0x0079 },
-	{ IMX471_REG_OPSYCK_DIV, 0x01 },
-	{ CCI_REG8(0x030d), 0x02 },
-	{ CCI_REG8(0x030e), 0x00 },
-	{ CCI_REG8(0x030f), 0x53 },
-	{ IMX471_REG_PLL_MULT_DRIV, IMX471_PLL_DUAL },
+static const struct cci_reg_sequence imx471_4656x3496_regs[] = {
+	{ CCI_REG8(0x0112), 0x0a },
+	{ CCI_REG8(0x0113), 0x0a },
+	{ CCI_REG8(0x0114), 0x03 },
+	{ CCI_REG8(0x0342), 0x14 },
+	{ CCI_REG8(0x0343), 0x00 },
+	{ CCI_REG8(0x0340), 0x0e },
+	{ CCI_REG8(0x0341), 0xb2 },
+	{ CCI_REG8(0x0344), 0x00 },
+	{ CCI_REG8(0x0345), 0x00 },
+	{ CCI_REG8(0x0346), 0x00 },
+	{ CCI_REG8(0x0347), 0x00 },
+	{ CCI_REG8(0x0348), 0x12 },
+	{ CCI_REG8(0x0349), 0x2f },
+	{ CCI_REG8(0x034a), 0x0d },
+	{ CCI_REG8(0x034b), 0xa7 },
+	{ CCI_REG8(0x0381), 0x01 },
+	{ CCI_REG8(0x0383), 0x01 },
+	{ CCI_REG8(0x0385), 0x01 },
+	{ CCI_REG8(0x0387), 0x01 },
+	{ CCI_REG8(0x0900), 0x00 },
+	{ CCI_REG8(0x0901), 0x11 },
+	{ CCI_REG8(0x0902), 0x0a },
+	{ CCI_REG8(0x3f4c), 0x01 },
+	{ CCI_REG8(0x3f4d), 0x01 },
+	{ CCI_REG8(0x0408), 0x00 },
+	{ CCI_REG8(0x0409), 0x00 },
+	{ CCI_REG8(0x040a), 0x00 },
+	{ CCI_REG8(0x040b), 0x00 },
+	{ CCI_REG8(0x040c), 0x12 },
+	{ CCI_REG8(0x040d), 0x30 },
+	{ CCI_REG8(0x040e), 0x0d },
+	{ CCI_REG8(0x040f), 0xa8 },
+	{ CCI_REG8(0x034c), 0x12 },
+	{ CCI_REG8(0x034d), 0x30 },
+	{ CCI_REG8(0x034e), 0x0d },
+	{ CCI_REG8(0x034f), 0xa8 },
+	{ CCI_REG8(0x0301), 0x06 },
+	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0305), 0x03 },
+	{ CCI_REG8(0x0306), 0x01 },
+	{ CCI_REG8(0x0307), 0x0f },
+	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030d), 0x06 },
+	{ CCI_REG8(0x030e), 0x01 },
+	{ CCI_REG8(0x030f), 0xd4 },
+	{ CCI_REG8(0x0310), 0x01 },
+	{ CCI_REG8(0x3f78), 0x02 },
+	{ CCI_REG8(0x3f79), 0x0a },
+	{ CCI_REG8(0x3ffe), 0x00 },
+	{ CCI_REG8(0x3fff), 0x18 },
+	{ CCI_REG8(0x5f0a), 0xb2 },
+	{ CCI_REG8(0x0202), 0x0e },
+	{ CCI_REG8(0x0203), 0xa0 },
+	{ CCI_REG8(0x0204), 0x00 },
+	{ CCI_REG8(0x0205), 0x00 },
+	{ CCI_REG8(0x020e), 0x01 },
+	{ CCI_REG8(0x020f), 0x00 },
+};
+
+static const struct cci_reg_sequence imx471_2328x1748_regs[] = {
+	{ CCI_REG8(0x0112), 0x0a },
+	{ CCI_REG8(0x0113), 0x0a },
+	{ CCI_REG8(0x0114), 0x03 },
+	{ CCI_REG8(0x0342), 0x0a },
+	{ CCI_REG8(0x0343), 0x00 },
+	{ CCI_REG8(0x0340), 0x08 },
+	{ CCI_REG8(0x0341), 0x4c },
+	{ CCI_REG8(0x0344), 0x00 },
+	{ CCI_REG8(0x0345), 0x00 },
+	{ CCI_REG8(0x0346), 0x00 },
+	{ CCI_REG8(0x0347), 0x00 },
+	{ CCI_REG8(0x0348), 0x12 },
+	{ CCI_REG8(0x0349), 0x2f },
+	{ CCI_REG8(0x034a), 0x0d },
+	{ CCI_REG8(0x034b), 0xa7 },
+	{ CCI_REG8(0x0381), 0x01 },
+	{ CCI_REG8(0x0383), 0x01 },
+	{ CCI_REG8(0x0385), 0x01 },
+	{ CCI_REG8(0x0387), 0x01 },
+	{ CCI_REG8(0x0900), 0x01 },
+	{ CCI_REG8(0x0901), 0x22 },
+	{ CCI_REG8(0x0902), 0x08 },
 	{ CCI_REG8(0x3f4c), 0x81 },
 	{ CCI_REG8(0x3f4d), 0x81 },
+	{ CCI_REG8(0x0408), 0x00 },
+	{ CCI_REG8(0x0409), 0x00 },
+	{ CCI_REG8(0x040a), 0x00 },
+	{ CCI_REG8(0x040b), 0x00 },
+	{ CCI_REG8(0x040c), 0x09 },
+	{ CCI_REG8(0x040d), 0x18 },
+	{ CCI_REG8(0x040e), 0x06 },
+	{ CCI_REG8(0x040f), 0xd4 },
+	{ CCI_REG8(0x034c), 0x09 },
+	{ CCI_REG8(0x034d), 0x18 },
+	{ CCI_REG8(0x034e), 0x06 },
+	{ CCI_REG8(0x034f), 0xd4 },
+	{ CCI_REG8(0x0301), 0x06 },
+	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0305), 0x03 },
+	{ CCI_REG8(0x0306), 0x00 },
+	{ CCI_REG8(0x0307), 0x99 },
+	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030d), 0x06 },
+	{ CCI_REG8(0x030e), 0x00 },
+	{ CCI_REG8(0x030f), 0xfa },
+	{ CCI_REG8(0x0310), 0x01 },
 	{ CCI_REG8(0x3f78), 0x01 },
 	{ CCI_REG8(0x3f79), 0x31 },
 	{ CCI_REG8(0x3ffe), 0x00 },
 	{ CCI_REG8(0x3fff), 0x8a },
 	{ CCI_REG8(0x5f0a), 0xb6 },
+	{ CCI_REG8(0x0202), 0x08 },
+	{ CCI_REG8(0x0203), 0x3a },
+	{ CCI_REG8(0x0204), 0x00 },
+	{ CCI_REG8(0x0205), 0x00 },
+	{ CCI_REG8(0x020e), 0x01 },
+	{ CCI_REG8(0x020f), 0x00 },
 };
 
-static const char * const imx471_test_pattern_menu[] = {
-	"Disabled",
-	"Solid Colour",
-	"Eight Vertical Colour Bars",
-	"Colour Bars With Fade to Grey",
-	"Pseudorandom Sequence (PN9)",
-};
-
-static const s64 link_freq_menu_items[] = {
-	IMX471_LINK_FREQ_DEFAULT,
-};
-
-/*
- * The Bayer formats for the flipping.
- * - no flip
- * - h flip
- * - v flip
- * - h and v flips
- */
-static const u32 imx471_hv_flips_bayer_order[] = {
-	MEDIA_BUS_FMT_SRGGB10_1X10,
-	MEDIA_BUS_FMT_SGRBG10_1X10,
-	MEDIA_BUS_FMT_SGBRG10_1X10,
-	MEDIA_BUS_FMT_SBGGR10_1X10,
-};
-
-static const struct imx471_mode imx471_modes[] = {
+static const struct imx471_mode imx471_supported_modes[] = {
 	{
-		.width = 1928,
-		.height = 1088,
-		.fll_def = 1308,
-		.fll_min = 1308,
-		.llp = 2328,
-		.default_mode_regs = mode_1928x1088_regs,
-		.default_mode_regs_length = ARRAY_SIZE(mode_1928x1088_regs),
+		/* 30 fps */
+		.width = 4656,
+		.height = 3496,
+		.hts = 5120,
+		.vts = 3762,
+		.link_freq_index = 0,
+		.pixel_rate = 578133333,
+		.crop = {
+			.left = 0,
+			.top = 0,
+			.width = 4656,
+			.height = 3496,
+		},
+		.reg_list = {
+			.regs = imx471_4656x3496_regs,
+			.num_regs = ARRAY_SIZE(imx471_4656x3496_regs),
+		},
+	},
+	{
+		/* 2x2 binned, 60 fps */
+		.width = 2328,
+		.height = 1748,
+		.hts = 2560,
+		.vts = 2124,
+		.link_freq_index = 1,
+		.pixel_rate = 326400000,
+		.crop = {
+			.left = 0,
+			.top = 0,
+			.width = 4656,
+			.height = 3496,
+		},
+		.reg_list = {
+			.regs = imx471_2328x1748_regs,
+			.num_regs = ARRAY_SIZE(imx471_2328x1748_regs),
+		},
 	},
 };
 
-static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
-{
-	for (unsigned int i = 0; i < ARRAY_SIZE(imx471_supply_name); i++)
-		sensor->supplies[i].supply = imx471_supply_name[i];
-
-	return devm_regulator_bulk_get(dev, ARRAY_SIZE(imx471_supply_name),
-				       sensor->supplies);
-}
-
 static int imx471_set_ctrl(struct v4l2_ctrl *ctrl)
 {
-	struct imx471 *sensor = container_of_const(ctrl->handler,
-						   struct imx471,
-						   ctrl_handler);
-	struct v4l2_subdev_state *state =
-			v4l2_subdev_get_locked_active_state(&sensor->sd);
-	const struct v4l2_mbus_framefmt *format =
-			v4l2_subdev_state_get_format(state, 0);
+	struct imx471 *imx471 = container_of(ctrl->handler, struct imx471,
+					     ctrl_handler);
+	const struct imx471_mode *mode = imx471->mode;
+	s64 exposure_max;
 	int ret;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
-		s64 exposure_max = format->height + ctrl->val -
-				   IMX471_EXPOSURE_MARGIN;
-		ret = __v4l2_ctrl_modify_range(sensor->exposure,
-					       sensor->exposure->minimum,
-					       exposure_max,
-					       sensor->exposure->step,
-					       exposure_max);
-		if (ret)
-			return ret;
+		/* Update max exposure while meeting expected vblanking */
+		exposure_max = mode->height + ctrl->val - IMX471_EXPOSURE_MARGIN;
+		__v4l2_ctrl_modify_range(imx471->exposure,
+					 imx471->exposure->minimum,
+					 exposure_max,
+					 imx471->exposure->step,
+					 imx471->exposure->default_value);
 	}
 
-	if (!pm_runtime_get_if_in_use(sensor->dev))
+	/* V4L2 controls are applied, when sensor is powered up for streaming */
+	if (!pm_runtime_get_if_active(imx471->dev))
 		return 0;
 
 	switch (ctrl->id) {
 	case V4L2_CID_ANALOGUE_GAIN:
-		ret = cci_write(sensor->regmap, IMX471_REG_ANALOG_GAIN,
-				ctrl->val, NULL);
-		break;
-	case V4L2_CID_DIGITAL_GAIN:
-		ret = cci_write(sensor->regmap, IMX471_REG_DIG_GAIN_GLOBAL,
+		ret = cci_write(imx471->regmap, IMX471_REG_AGAIN,
 				ctrl->val, NULL);
 		break;
 	case V4L2_CID_EXPOSURE:
-		ret = cci_write(sensor->regmap, IMX471_REG_EXPOSURE,
+		ret = cci_write(imx471->regmap, IMX471_REG_EXPOSURE,
 				ctrl->val, NULL);
 		break;
 	case V4L2_CID_VBLANK:
-		/* Update FLL that meets expected vertical blanking */
-		ret = cci_write(sensor->regmap, IMX471_REG_FLL,
-				format->height + ctrl->val, NULL);
+		ret = cci_write(imx471->regmap, IMX471_REG_VTS,
+				ctrl->val + mode->height, NULL);
 		break;
 	case V4L2_CID_TEST_PATTERN:
-		ret = cci_write(sensor->regmap, IMX471_REG_TEST_PATTERN,
+		ret = cci_write(imx471->regmap, IMX471_REG_TEST_PATTERN,
 				ctrl->val, NULL);
-		break;
-	case V4L2_CID_HFLIP:
-	case V4L2_CID_VFLIP:
-		ret = cci_write(sensor->regmap, IMX471_REG_ORIENTATION,
-				sensor->hflip->val | sensor->vflip->val << 1,
-				NULL);
 		break;
 	default:
 		ret = -EINVAL;
-		dev_err(sensor->dev, "ctrl(id:0x%x,val:0x%x) is not handled\n",
-			ctrl->id, ctrl->val);
 		break;
 	}
 
-	pm_runtime_put(sensor->dev);
+	pm_runtime_put(imx471->dev);
 
 	return ret;
 }
@@ -367,25 +483,206 @@ static const struct v4l2_ctrl_ops imx471_ctrl_ops = {
 	.s_ctrl = imx471_set_ctrl,
 };
 
-static u32 imx471_get_format_code(struct imx471 *sensor)
+static int imx471_init_controls(struct imx471 *imx471)
 {
-	unsigned int i;
+	struct v4l2_ctrl_handler *ctrl_hdlr = &imx471->ctrl_handler;
+	const struct imx471_mode *mode = imx471->mode;
+	s64 hblank, vblank, exposure_max;
+	struct v4l2_fwnode_device_properties props;
+	int ret;
 
-	i = (sensor->vflip->val ? 2 : 0) | (sensor->hflip->val ? 1 : 0);
+	v4l2_ctrl_handler_init(ctrl_hdlr, 9);
 
-	return imx471_hv_flips_bayer_order[i];
+	imx471->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &imx471_ctrl_ops,
+						   V4L2_CID_LINK_FREQ,
+						   ARRAY_SIZE(imx471_link_freq_menu) - 1,
+						   mode->link_freq_index,
+						   imx471_link_freq_menu);
+	if (imx471->link_freq)
+		imx471->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	imx471->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
+					       V4L2_CID_PIXEL_RATE,
+					       imx471_supported_modes[1].pixel_rate,
+					       imx471_supported_modes[0].pixel_rate,
+					       1, mode->pixel_rate);
+	if (imx471->pixel_rate)
+		imx471->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	hblank = mode->hts - mode->width;
+	imx471->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
+					   V4L2_CID_HBLANK, hblank,
+					   hblank, 1, hblank);
+	if (imx471->hblank)
+		imx471->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+
+	vblank = mode->vts - mode->height;
+	imx471->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
+					   V4L2_CID_VBLANK, vblank,
+					   IMX471_VTS_MAX - mode->height, 1,
+					   vblank);
+
+	v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+			  IMX471_AGAIN_MIN, IMX471_AGAIN_MAX,
+			  IMX471_AGAIN_STEP, IMX471_AGAIN_DEFAULT);
+
+	exposure_max = mode->vts - IMX471_EXPOSURE_MARGIN;
+	imx471->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
+					     V4L2_CID_EXPOSURE,
+					     IMX471_EXPOSURE_MIN,
+					     exposure_max,
+					     IMX471_EXPOSURE_STEP,
+					     IMX471_EXPOSURE_DEFAULT);
+
+	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &imx471_ctrl_ops,
+				     V4L2_CID_TEST_PATTERN,
+				     ARRAY_SIZE(imx471_test_pattern_menu) - 1,
+				     0, 0, imx471_test_pattern_menu);
+
+	ret = v4l2_fwnode_device_parse(imx471->dev, &props);
+	if (ret)
+		goto error_free_hdlr;
+
+	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx471_ctrl_ops,
+					      &props);
+	if (ret)
+		goto error_free_hdlr;
+
+	if (ctrl_hdlr->error) {
+		ret = ctrl_hdlr->error;
+		goto error_free_hdlr;
+	}
+
+	imx471->sd.ctrl_handler = ctrl_hdlr;
+
+	return 0;
+
+error_free_hdlr:
+	v4l2_ctrl_handler_free(ctrl_hdlr);
+
+	return ret;
+}
+
+static int imx471_enable_streams(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *state, u32 pad,
+				 u64 streams_mask)
+{
+	struct imx471 *imx471 = to_imx471(sd);
+	const struct imx471_reg_list *reg_list = &imx471->mode->reg_list;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(imx471->dev);
+	if (ret)
+		return ret;
+
+	ret = cci_multi_reg_write(imx471->regmap, imx471_init_regs,
+				  ARRAY_SIZE(imx471_init_regs), NULL);
+	cci_multi_reg_write(imx471->regmap, reg_list->regs,
+			    reg_list->num_regs, &ret);
+	if (ret)
+		goto error;
+
+	ret = __v4l2_ctrl_handler_setup(imx471->sd.ctrl_handler);
+	if (ret)
+		goto error;
+
+	ret = cci_write(imx471->regmap, IMX471_REG_MODE_SELECT,
+			IMX471_MODE_STREAMING, NULL);
+	if (ret)
+		goto error;
+
+	return 0;
+
+error:
+	dev_err(imx471->dev, "failed to start streaming: %d\n", ret);
+	pm_runtime_put_autosuspend(imx471->dev);
+
+	return ret;
+}
+
+static int imx471_disable_streams(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *state, u32 pad,
+				  u64 streams_mask)
+{
+	struct imx471 *imx471 = to_imx471(sd);
+	int ret;
+
+	ret = cci_write(imx471->regmap, IMX471_REG_MODE_SELECT,
+			IMX471_MODE_STANDBY, NULL);
+	if (ret)
+		dev_err(imx471->dev, "failed to stop streaming: %d\n", ret);
+
+	pm_runtime_put_autosuspend(imx471->dev);
+
+	return ret;
+}
+
+static void imx471_update_pad_format(const struct imx471_mode *mode,
+				     struct v4l2_mbus_framefmt *fmt)
+{
+	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
+	fmt->field = V4L2_FIELD_NONE;
+	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+}
+
+static int imx471_set_pad_format(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *state,
+				 struct v4l2_subdev_format *fmt)
+{
+	struct imx471 *imx471 = to_imx471(sd);
+	s64 hblank, vblank, exposure_max;
+	const struct imx471_mode *mode;
+
+	mode = v4l2_find_nearest_size(imx471_supported_modes,
+				      ARRAY_SIZE(imx471_supported_modes),
+				      width, height,
+				      fmt->format.width, fmt->format.height);
+
+	imx471_update_pad_format(mode, &fmt->format);
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY || imx471->mode == mode)
+		goto set_format;
+
+	__v4l2_ctrl_s_ctrl(imx471->link_freq, mode->link_freq_index);
+	__v4l2_ctrl_s_ctrl_int64(imx471->pixel_rate, mode->pixel_rate);
+
+	hblank = mode->hts - mode->width;
+	__v4l2_ctrl_modify_range(imx471->hblank, hblank, hblank, 1, hblank);
+
+	vblank = mode->vts - mode->height;
+	__v4l2_ctrl_modify_range(imx471->vblank, vblank,
+				 IMX471_VTS_MAX - mode->height, 1, vblank);
+	__v4l2_ctrl_s_ctrl(imx471->vblank, vblank);
+
+	exposure_max = mode->vts - IMX471_EXPOSURE_MARGIN;
+	__v4l2_ctrl_modify_range(imx471->exposure, IMX471_EXPOSURE_MIN,
+				 exposure_max, IMX471_EXPOSURE_STEP,
+				 IMX471_EXPOSURE_DEFAULT);
+
+	if (imx471->sd.ctrl_handler->error)
+		return imx471->sd.ctrl_handler->error;
+
+	imx471->mode = mode;
+
+set_format:
+	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
+
+	return 0;
 }
 
 static int imx471_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
-	struct imx471 *sensor = to_imx471(sd);
-
-	if (code->index >= (ARRAY_SIZE(imx471_hv_flips_bayer_order) / 4))
+	if (code->index > 0)
 		return -EINVAL;
 
-	code->code = imx471_get_format_code(sensor);
+	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 
 	return 0;
 }
@@ -394,248 +691,57 @@ static int imx471_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(imx471_modes))
+	if (fse->index >= ARRAY_SIZE(imx471_supported_modes))
 		return -EINVAL;
 
-	fse->min_width = imx471_modes[fse->index].width;
+	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+		return -EINVAL;
+
+	fse->min_width = imx471_supported_modes[fse->index].width;
 	fse->max_width = fse->min_width;
-	fse->min_height = imx471_modes[fse->index].height;
+	fse->min_height = imx471_supported_modes[fse->index].height;
 	fse->max_height = fse->min_height;
 
 	return 0;
-}
-
-static void imx471_update_pad_format(struct imx471 *sensor,
-				     const struct imx471_mode *mode,
-				     struct v4l2_subdev_format *fmt)
-{
-	fmt->format.code = imx471_get_format_code(sensor);
-	fmt->format.width = mode->width;
-	fmt->format.height = mode->height;
-	fmt->format.field = V4L2_FIELD_NONE;
-}
-
-static int imx471_set_pad_format(struct v4l2_subdev *sd,
-				 struct v4l2_subdev_state *sd_state,
-				 struct v4l2_subdev_format *fmt)
-{
-	struct imx471 *sensor = to_imx471(sd);
-	const struct imx471_mode *mode;
-	int h_blank, ret;
-
-	mode = v4l2_find_nearest_size(imx471_modes, ARRAY_SIZE(imx471_modes),
-				      width, height, fmt->format.width,
-				      fmt->format.height);
-
-	imx471_update_pad_format(sensor, mode, fmt);
-
-	*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
-
-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
-		return 0;
-
-	if (media_entity_is_streaming(&sensor->sd.entity))
-		return -EBUSY;
-
-	ret = __v4l2_ctrl_modify_range(sensor->vblank,
-				       mode->fll_min - mode->height,
-				       IMX471_FLL_MAX - mode->height,
-				       1,
-				       mode->fll_def - mode->height);
-	if (ret)
-		return ret;
-
-	h_blank = mode->llp - mode->width;
-	/*
-	 * Currently hblank is not changeable.
-	 * So FPS control is done only by vblank.
-	 */
-	return __v4l2_ctrl_modify_range(sensor->hblank, h_blank,
-					h_blank, 1, h_blank);
 }
 
 static int imx471_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
+	struct imx471 *imx471 = to_imx471(sd);
+
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
-		sel->r = *v4l2_subdev_state_get_crop(sd_state, sel->pad);
-		break;
-
+		sel->r = imx471->mode->crop;
+		return 0;
 	case V4L2_SEL_TGT_NATIVE_SIZE:
-		sel->r.top = 0;
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
 		sel->r.left = 0;
+		sel->r.top = 0;
 		sel->r.width = IMX471_NATIVE_WIDTH;
 		sel->r.height = IMX471_NATIVE_HEIGHT;
 		return 0;
-
-	case V4L2_SEL_TGT_CROP_DEFAULT:
-	case V4L2_SEL_TGT_CROP_BOUNDS:
-		sel->r.top = IMX471_PIXEL_ARRAY_TOP;
-		sel->r.left = IMX471_PIXEL_ARRAY_LEFT;
-		sel->r.width = IMX471_PIXEL_ARRAY_WIDTH;
-		sel->r.height = IMX471_PIXEL_ARRAY_HEIGHT;
-		return 0;
+	default:
+		return -EINVAL;
 	}
-
-	return -EINVAL;
 }
 
 static int imx471_init_state(struct v4l2_subdev *sd,
-			     struct v4l2_subdev_state *sd_state)
+			     struct v4l2_subdev_state *state)
 {
+	struct imx471 *imx471 = to_imx471(sd);
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_TRY,
+		.pad = 0,
 		.format = {
-			.code = MEDIA_BUS_FMT_SRGGB10_1X10,
-			.width = imx471_modes[0].width,
-			.height = imx471_modes[0].height,
+			.width = imx471->mode->width,
+			.height = imx471->mode->height,
 		},
 	};
 
-	return imx471_set_pad_format(sd, sd_state, &fmt);
-}
-
-static int imx471_identify_module(struct imx471 *sensor)
-{
-	int ret;
-	u64 val;
-
-	ret = cci_read(sensor->regmap, IMX471_REG_CHIP_ID, &val, NULL);
-	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to read chip id\n");
-
-	if (val != IMX471_CHIP_ID)
-		return dev_err_probe(sensor->dev, -EIO,
-				     "chip id mismatch: %x!=%llx\n",
-				     IMX471_CHIP_ID, val);
-
-	return 0;
-}
-
-static int imx471_power_off(struct device *dev)
-{
-	struct v4l2_subdev *sd = dev_get_drvdata(dev);
-	struct imx471 *sensor = to_imx471(sd);
-
-	clk_disable_unprepare(sensor->img_clk);
-	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
-
-	regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
-			       sensor->supplies);
-
-	return 0;
-}
-
-static int imx471_power_on(struct device *dev)
-{
-	struct v4l2_subdev *sd = dev_get_drvdata(dev);
-	struct imx471 *sensor = to_imx471(sd);
-	int ret;
-
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx471_supply_name),
-				    sensor->supplies);
-	if (ret < 0) {
-		dev_err(dev, "failed to enable regulators: %d\n", ret);
-		return ret;
-	}
-
-	ret = clk_prepare_enable(sensor->img_clk);
-	if (ret < 0) {
-		regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
-				       sensor->supplies);
-		dev_err(dev, "failed to enable imaging clock: %d\n", ret);
-		return ret;
-	}
-
-	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
-
-	usleep_range(10000, 15000);
-
-	return 0;
-}
-
-static int imx471_enable_stream(struct v4l2_subdev *sd,
-				struct v4l2_subdev_state *state,
-				u32 pad, u64 streams_mask)
-{
-	struct imx471 *sensor = to_imx471(sd);
-	const struct imx471_mode *mode;
-	struct v4l2_mbus_framefmt *fmt;
-	int ret;
-
-	ret = pm_runtime_resume_and_get(sensor->dev);
-	if (ret)
-		return ret;
-
-	ret = imx471_identify_module(sensor);
-	if (ret)
-		goto error_powerdown;
-
-	ret = cci_multi_reg_write(sensor->regmap, imx471_global_regs,
-				  ARRAY_SIZE(imx471_global_regs), NULL);
-	if (ret) {
-		dev_err(sensor->dev, "failed to set global settings: %d\n",
-			ret);
-		goto error_powerdown;
-	}
-
-	fmt = v4l2_subdev_state_get_format(state, 0);
-	mode = v4l2_find_nearest_size(imx471_modes, ARRAY_SIZE(imx471_modes),
-				      width, height, fmt->width, fmt->height);
-
-	ret = cci_multi_reg_write(sensor->regmap, mode->default_mode_regs,
-				  mode->default_mode_regs_length, NULL);
-	if (ret) {
-		dev_err(sensor->dev, "failed to set mode: %d\n", ret);
-		goto error_powerdown;
-	}
-
-	ret = cci_write(sensor->regmap, IMX471_REG_DPGA_USE_GLOBAL_GAIN, 1,
-			NULL);
-	if (ret)
-		goto error_powerdown;
-
-	ret = __v4l2_ctrl_handler_setup(&sensor->ctrl_handler);
-	if (ret)
-		goto error_powerdown;
-
-	ret = cci_write(sensor->regmap, IMX471_REG_MODE_SELECT,
-			IMX471_MODE_STREAMING, NULL);
-	if (ret)
-		goto error_powerdown;
-
-	__v4l2_ctrl_grab(sensor->vflip, true);
-	__v4l2_ctrl_grab(sensor->hflip, true);
-
-	return ret;
-
-error_powerdown:
-	pm_runtime_put(sensor->dev);
-
-	return ret;
-}
-
-static int imx471_disable_stream(struct v4l2_subdev *sd,
-				 struct v4l2_subdev_state *state,
-				 u32 pad, u64 streams_mask)
-{
-	struct imx471 *sensor = to_imx471(sd);
-	int ret;
-
-	ret = cci_write(sensor->regmap, IMX471_REG_MODE_SELECT,
-			IMX471_MODE_STANDBY, NULL);
-	pm_runtime_put(sensor->dev);
-
-	if (ret)
-		dev_err(sensor->dev,
-			"failed to disable stream with return value: %d\n",
-			ret);
-
-	__v4l2_ctrl_grab(sensor->vflip, false);
-	__v4l2_ctrl_grab(sensor->hflip, false);
+	imx471_set_pad_format(sd, state, &fmt);
 
 	return 0;
 }
@@ -645,13 +751,13 @@ static const struct v4l2_subdev_video_ops imx471_video_ops = {
 };
 
 static const struct v4l2_subdev_pad_ops imx471_pad_ops = {
-	.enum_mbus_code = imx471_enum_mbus_code,
-	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = imx471_set_pad_format,
+	.get_fmt = v4l2_subdev_get_fmt,
 	.get_selection = imx471_get_selection,
+	.enum_mbus_code = imx471_enum_mbus_code,
 	.enum_frame_size = imx471_enum_frame_size,
-	.enable_streams = imx471_enable_stream,
-	.disable_streams = imx471_disable_stream,
+	.enable_streams = imx471_enable_streams,
+	.disable_streams = imx471_disable_streams,
 };
 
 static const struct v4l2_subdev_ops imx471_subdev_ops = {
@@ -663,251 +769,239 @@ static const struct v4l2_subdev_internal_ops imx471_internal_ops = {
 	.init_state = imx471_init_state,
 };
 
-static int imx471_init_controls(struct imx471 *sensor)
+static const struct media_entity_operations imx471_subdev_entity_ops = {
+	.link_validate = v4l2_subdev_link_validate,
+};
+
+static int imx471_identify_sensor(struct imx471 *imx471)
 {
-	const struct imx471_mode *mode = &imx471_modes[0];
-	struct v4l2_fwnode_device_properties props;
-	struct v4l2_ctrl_handler *ctrl_hdlr;
-	struct v4l2_ctrl *link_freq;
-	s64 exposure_max, hblank;
-	u64 pixel_rate;
+	u64 val;
 	int ret;
 
-	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
+	ret = cci_read(imx471->regmap, IMX471_REG_CHIP_ID, &val, NULL);
 	if (ret) {
-		dev_err(sensor->dev, "failed to parse fwnode: %d\n", ret);
+		dev_err(imx471->dev, "failed to read chip id: %d\n", ret);
 		return ret;
 	}
 
-	ctrl_hdlr = &sensor->ctrl_handler;
-	v4l2_ctrl_handler_init(ctrl_hdlr, 12);
-
-	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx471_ctrl_ops, &props);
-
-	link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
-					   &imx471_ctrl_ops,
-					   V4L2_CID_LINK_FREQ,
-					   ARRAY_SIZE(link_freq_menu_items) - 1,
-					   0,
-					   link_freq_menu_items);
-
-	/* pixel_rate = link_freq * 2 * nr_of_lanes / bits_per_sample */
-	pixel_rate = div_u64(IMX471_LINK_FREQ_DEFAULT * 2 * 4, 10);
-
-	v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
-			  V4L2_CID_PIXEL_RATE, pixel_rate,
-			  pixel_rate, 1, pixel_rate);
-
-	sensor->vblank = v4l2_ctrl_new_std(ctrl_hdlr,
-					   &imx471_ctrl_ops,
-					   V4L2_CID_VBLANK,
-					   mode->fll_min - mode->height,
-					   IMX471_FLL_MAX - mode->height,
-					   1,
-					   mode->fll_def - mode->height);
-
-	hblank = mode->llp - mode->width;
-	sensor->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
-					   V4L2_CID_HBLANK, hblank, hblank,
-					   1, hblank);
-
-	/* fll >= exposure time + adjust parameter (default value is 18) */
-	exposure_max = mode->fll_def - IMX471_EXPOSURE_MARGIN;
-	sensor->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
-					     V4L2_CID_EXPOSURE,
-					     IMX471_EXPOSURE_MIN, exposure_max,
-					     IMX471_EXPOSURE_STEP,
-					     IMX471_EXPOSURE_DEFAULT);
-
-	v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  IMX471_ANA_GAIN_MIN, IMX471_ANA_GAIN_MAX,
-			  IMX471_ANA_GAIN_STEP, IMX471_ANA_GAIN_DEFAULT);
-
-	v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
-			  IMX471_DGTL_GAIN_MIN, IMX471_DGTL_GAIN_MAX,
-			  IMX471_DGTL_GAIN_STEP, IMX471_DGTL_GAIN_DEFAULT);
-
-	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &imx471_ctrl_ops,
-				     V4L2_CID_TEST_PATTERN,
-				     ARRAY_SIZE(imx471_test_pattern_menu) - 1,
-				     0, 0, imx471_test_pattern_menu);
-
-	sensor->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
-					  V4L2_CID_HFLIP, 0, 1, 1, 0);
-
-	sensor->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &imx471_ctrl_ops,
-					  V4L2_CID_VFLIP, 0, 1, 1, 0);
-
-	if (ctrl_hdlr->error) {
-		dev_err(sensor->dev, "%s control init failed: %d\n",
-			__func__, ctrl_hdlr->error);
-		goto error;
+	if (val != IMX471_CHIP_ID) {
+		dev_err(imx471->dev, "chip id mismatch: %x!=%llx\n",
+			IMX471_CHIP_ID, val);
+		return -ENODEV;
 	}
 
-	link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	sensor->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
-	sensor->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
-
-	sensor->sd.ctrl_handler = ctrl_hdlr;
-
 	return 0;
-
-error:
-	v4l2_ctrl_handler_free(ctrl_hdlr);
-
-	return ctrl_hdlr->error;
 }
 
-static int imx471_check_hwcfg(struct imx471 *sensor)
+static int imx471_check_hwcfg(struct imx471 *imx471)
 {
+	struct fwnode_handle *fwnode = dev_fwnode(imx471->dev), *ep;
 	struct v4l2_fwnode_endpoint bus_cfg = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY,
 	};
-	struct fwnode_handle *ep, *fwnode = dev_fwnode(sensor->dev);
-	unsigned long link_freq_bitmap;
-	struct clk *clk;
+	unsigned long freq_bitmap;
 	int ret;
 
-	clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);
-	if (IS_ERR(clk))
-		return dev_err_probe(sensor->dev, PTR_ERR(clk),
-				     "can't get clock frequency\n");
+	if (!fwnode)
+		return -ENODEV;
 
-	if (clk_get_rate(clk) != IMX471_EXT_CLK)
-		return dev_err_probe(sensor->dev, -EINVAL,
-				     "external clock %lu is not supported\n",
-				     clk_get_rate(clk));
+	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
+	if (!ep)
+		return -EINVAL;
 
-	ep = fwnode_graph_get_endpoint_by_id(fwnode, 0, 0, 0);
 	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
 	fwnode_handle_put(ep);
 	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "parsing endpoint failed\n");
+		return ret;
 
-	if (bus_cfg.bus.mipi_csi2.num_data_lanes != 4) {
-		ret = dev_err_probe(sensor->dev, -EINVAL,
-				    "number of CSI2 data lanes %u is not supported\n",
-				    bus_cfg.bus.mipi_csi2.num_data_lanes);
-		goto done_endpoint_free;
+	if (bus_cfg.bus.mipi_csi2.num_data_lanes != IMX471_DATA_LANES) {
+		dev_err(imx471->dev, "Invalid number of data lanes: %u\n",
+			bus_cfg.bus.mipi_csi2.num_data_lanes);
+		ret = -EINVAL;
+		goto endpoint_free;
 	}
 
-	ret = v4l2_link_freq_to_bitmap(sensor->dev, bus_cfg.link_frequencies,
+	ret = v4l2_link_freq_to_bitmap(imx471->dev, bus_cfg.link_frequencies,
 				       bus_cfg.nr_of_link_frequencies,
-				       link_freq_menu_items,
-				       ARRAY_SIZE(link_freq_menu_items),
-				       &link_freq_bitmap);
+				       imx471_link_freq_menu,
+				       ARRAY_SIZE(imx471_link_freq_menu),
+				       &freq_bitmap);
+	if (ret)
+		goto endpoint_free;
 
-done_endpoint_free:
+	/* Both link frequencies are needed, one for each mode */
+	if (freq_bitmap != GENMASK(ARRAY_SIZE(imx471_link_freq_menu) - 1, 0)) {
+		dev_err(imx471->dev, "Not all link frequencies are supported\n");
+		ret = -EINVAL;
+	}
+
+endpoint_free:
 	v4l2_fwnode_endpoint_free(&bus_cfg);
 
 	return ret;
 }
 
-static int imx471_probe(struct i2c_client *client)
+static int imx471_power_on(struct device *dev)
 {
-	struct imx471 *sensor;
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx471 *imx471 = to_imx471(sd);
 	int ret;
 
-	sensor = devm_kzalloc(&client->dev, sizeof(*sensor), GFP_KERNEL);
-	if (!sensor)
-		return dev_err_probe(&client->dev, -ENOMEM,
-				     "failed to allocate memory\n");
-
-	sensor->dev = &client->dev;
-
-	ret = imx471_check_hwcfg(sensor);
+	ret = regulator_bulk_enable(IMX471_NUM_SUPPLIES, imx471->supplies);
 	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to check hwcfg: %d\n", ret);
+		return ret;
 
-	ret = imx471_get_regulators(sensor->dev, sensor);
+	/* Let the supplies settle before the clock is enabled */
+	usleep_range(2 * USEC_PER_MSEC, 3 * USEC_PER_MSEC);
+
+	ret = clk_prepare_enable(imx471->mclk);
 	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to get regulators\n");
+		goto disable_regulators;
 
-	sensor->reset_gpio = devm_gpiod_get_optional(sensor->dev, "reset",
-						     GPIOD_OUT_HIGH);
-	if (IS_ERR(sensor->reset_gpio))
-		return dev_err_probe(sensor->dev, PTR_ERR(sensor->reset_gpio),
-				     "failed to get reset gpio\n");
-
-	sensor->img_clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);
-	if (IS_ERR(sensor->img_clk))
-		return dev_err_probe(sensor->dev, PTR_ERR(sensor->img_clk),
-				     "failed to get imaging clock\n");
-
-	v4l2_i2c_subdev_init(&sensor->sd, client, &imx471_subdev_ops);
-
-	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
-	if (IS_ERR(sensor->regmap))
-		return dev_err_probe(sensor->dev, PTR_ERR(sensor->regmap),
-				     "failed to initialize CCI\n");
-
-	ret = imx471_power_on(sensor->dev);
-	if (ret)
-		return dev_err_probe(sensor->dev, ret,
-				     "failed to power on\n");
-
-	ret = imx471_identify_module(sensor);
-	if (ret) {
-		dev_err_probe(sensor->dev, ret, "failed to find sensor: %d\n",
-			      ret);
-		goto error_power_off;
-	}
-
-	ret = imx471_init_controls(sensor);
-	if (ret) {
-		dev_err_probe(sensor->dev, ret, "failed to init controls: %d\n",
-			      ret);
-		goto error_power_off;
-	}
-
-	sensor->sd.internal_ops = &imx471_internal_ops;
-	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
-	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
-
-	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
-	if (ret) {
-		dev_err_probe(sensor->dev, ret,
-			      "failed to init entity pads: %d\n", ret);
-		goto error_v4l2_ctrl_handler_free;
-	}
-
-	sensor->sd.state_lock = sensor->ctrl_handler.lock;
-	ret = v4l2_subdev_init_finalize(&sensor->sd);
-	if (ret < 0) {
-		dev_err_probe(sensor->dev, ret, "failed to init subdev: %d\n",
-			      ret);
-		goto error_media_entity_pm;
-	}
-
-	pm_runtime_set_active(sensor->dev);
-	pm_runtime_enable(sensor->dev);
-
-	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
-	if (ret < 0)
-		goto error_v4l2_subdev_cleanup;
-
-	pm_runtime_idle(sensor->dev);
+	usleep_range(2 * USEC_PER_MSEC, 3 * USEC_PER_MSEC);
+	gpiod_set_value_cansleep(imx471->reset_gpio, 0);
+	usleep_range(10 * USEC_PER_MSEC, 15 * USEC_PER_MSEC);
 
 	return 0;
 
-error_v4l2_subdev_cleanup:
-	pm_runtime_disable(sensor->dev);
-	pm_runtime_set_suspended(sensor->dev);
-	v4l2_subdev_cleanup(&sensor->sd);
+disable_regulators:
+	regulator_bulk_disable(IMX471_NUM_SUPPLIES, imx471->supplies);
 
-error_media_entity_pm:
-	media_entity_cleanup(&sensor->sd.entity);
+	return ret;
+}
 
-error_v4l2_ctrl_handler_free:
-	v4l2_ctrl_handler_free(sensor->sd.ctrl_handler);
+static int imx471_power_off(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx471 *imx471 = to_imx471(sd);
 
-error_power_off:
-	imx471_power_off(sensor->dev);
+	gpiod_set_value_cansleep(imx471->reset_gpio, 1);
+
+	clk_disable_unprepare(imx471->mclk);
+
+	regulator_bulk_disable(IMX471_NUM_SUPPLIES, imx471->supplies);
+
+	return 0;
+}
+
+static int imx471_probe(struct i2c_client *client)
+{
+	struct imx471 *imx471;
+	unsigned long freq;
+	unsigned int i;
+	int ret;
+
+	imx471 = devm_kzalloc(&client->dev, sizeof(*imx471), GFP_KERNEL);
+	if (!imx471)
+		return -ENOMEM;
+
+	imx471->dev = &client->dev;
+	v4l2_i2c_subdev_init(&imx471->sd, client, &imx471_subdev_ops);
+
+	imx471->regmap = devm_cci_regmap_init_i2c(client, 16);
+	if (IS_ERR(imx471->regmap))
+		return dev_err_probe(imx471->dev, PTR_ERR(imx471->regmap),
+				     "failed to init CCI\n");
+
+	imx471->mclk = devm_v4l2_sensor_clk_get(imx471->dev, NULL);
+	if (IS_ERR(imx471->mclk))
+		return dev_err_probe(imx471->dev, PTR_ERR(imx471->mclk),
+				     "failed to get MCLK clock\n");
+
+	freq = clk_get_rate(imx471->mclk);
+	if (freq != IMX471_MCLK_FREQ)
+		return dev_err_probe(imx471->dev, -EINVAL,
+				     "MCLK clock frequency %lu is not supported\n",
+				     freq);
+
+	ret = imx471_check_hwcfg(imx471);
+	if (ret)
+		return dev_err_probe(imx471->dev, ret,
+				     "failed to check HW configuration\n");
+
+	imx471->reset_gpio = devm_gpiod_get_optional(imx471->dev, "reset",
+						     GPIOD_OUT_HIGH);
+	if (IS_ERR(imx471->reset_gpio))
+		return dev_err_probe(imx471->dev, PTR_ERR(imx471->reset_gpio),
+				     "cannot get reset GPIO\n");
+
+	for (i = 0; i < IMX471_NUM_SUPPLIES; i++)
+		imx471->supplies[i].supply = imx471_supply_names[i];
+
+	ret = devm_regulator_bulk_get(imx471->dev, IMX471_NUM_SUPPLIES,
+				      imx471->supplies);
+	if (ret)
+		return dev_err_probe(imx471->dev, ret,
+				     "failed to get supply regulators\n");
+
+	/* The sensor must be powered on to read the CHIP_ID register */
+	ret = imx471_power_on(imx471->dev);
+	if (ret)
+		return ret;
+
+	ret = imx471_identify_sensor(imx471);
+	if (ret) {
+		dev_err_probe(imx471->dev, ret, "failed to find sensor\n");
+		goto power_off;
+	}
+
+	imx471->mode = &imx471_supported_modes[0];
+	ret = imx471_init_controls(imx471);
+	if (ret) {
+		dev_err_probe(imx471->dev, ret, "failed to init controls\n");
+		goto power_off;
+	}
+
+	imx471->sd.state_lock = imx471->ctrl_handler.lock;
+	imx471->sd.internal_ops = &imx471_internal_ops;
+	imx471->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	imx471->sd.entity.ops = &imx471_subdev_entity_ops;
+	imx471->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
+	imx471->pad.flags = MEDIA_PAD_FL_SOURCE;
+
+	ret = media_entity_pads_init(&imx471->sd.entity, 1, &imx471->pad);
+	if (ret) {
+		dev_err_probe(imx471->dev, ret,
+			      "failed to init media entity pads\n");
+		goto v4l2_ctrl_handler_free;
+	}
+
+	ret = v4l2_subdev_init_finalize(&imx471->sd);
+	if (ret < 0) {
+		dev_err_probe(imx471->dev, ret,
+			      "failed to finalize subdev init\n");
+		goto media_entity_cleanup;
+	}
+
+	pm_runtime_set_active(imx471->dev);
+	pm_runtime_enable(imx471->dev);
+
+	ret = v4l2_async_register_subdev_sensor(&imx471->sd);
+	if (ret < 0) {
+		dev_err_probe(imx471->dev, ret,
+			      "failed to register V4L2 subdev\n");
+		goto subdev_cleanup;
+	}
+
+	pm_runtime_set_autosuspend_delay(imx471->dev, 1000);
+	pm_runtime_use_autosuspend(imx471->dev);
+	pm_runtime_idle(imx471->dev);
+
+	return 0;
+
+subdev_cleanup:
+	v4l2_subdev_cleanup(&imx471->sd);
+	pm_runtime_disable(imx471->dev);
+	pm_runtime_set_suspended(imx471->dev);
+
+media_entity_cleanup:
+	media_entity_cleanup(&imx471->sd.entity);
+
+v4l2_ctrl_handler_free:
+	v4l2_ctrl_handler_free(imx471->sd.ctrl_handler);
+
+power_off:
+	imx471_power_off(imx471->dev);
 
 	return ret;
 }
@@ -915,43 +1009,42 @@ error_power_off:
 static void imx471_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct imx471 *imx471 = to_imx471(sd);
 
 	v4l2_async_unregister_subdev(sd);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
+	pm_runtime_disable(imx471->dev);
 
-	pm_runtime_disable(&client->dev);
-
-	if (!pm_runtime_status_suspended(&client->dev)) {
-		imx471_power_off(&client->dev);
-		pm_runtime_set_suspended(&client->dev);
+	if (!pm_runtime_status_suspended(imx471->dev)) {
+		imx471_power_off(imx471->dev);
+		pm_runtime_set_suspended(imx471->dev);
 	}
 }
 
-static DEFINE_RUNTIME_DEV_PM_OPS(imx471_pm_ops, imx471_power_off,
-				 imx471_power_on, NULL);
+static const struct dev_pm_ops imx471_pm_ops = {
+	SET_RUNTIME_PM_OPS(imx471_power_off, imx471_power_on, NULL)
+};
 
-static const struct acpi_device_id imx471_acpi_ids[] __maybe_unused = {
-	{ "SONY471A" },
-	{ "TBE20A0" },
+static const struct of_device_id imx471_of_match[] = {
+	{ .compatible = "sony,imx471" },
 	{ /* sentinel */ }
 };
-MODULE_DEVICE_TABLE(acpi, imx471_acpi_ids);
+MODULE_DEVICE_TABLE(of, imx471_of_match);
 
 static struct i2c_driver imx471_i2c_driver = {
 	.driver = {
 		.name = "imx471",
-		.acpi_match_table = ACPI_PTR(imx471_acpi_ids),
-		.pm = pm_sleep_ptr(&imx471_pm_ops),
+		.pm = &imx471_pm_ops,
+		.of_match_table = imx471_of_match,
 	},
 	.probe = imx471_probe,
 	.remove = imx471_remove,
 };
+
 module_i2c_driver(imx471_i2c_driver);
 
-MODULE_AUTHOR("Jimmy Su <jimmy.su@intel.com>");
-MODULE_AUTHOR("Serin Yeh <serin.yeh@intel.com>");
-MODULE_AUTHOR("Kate Hsuan <hpa@redhat.com>");
-MODULE_DESCRIPTION("Sony imx471 sensor driver");
+MODULE_AUTHOR("Timo <1788603+darknagel@users.noreply.github.com>");
+MODULE_DESCRIPTION("Sony IMX471 image sensor driver");
 MODULE_LICENSE("GPL");

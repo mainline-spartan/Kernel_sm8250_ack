@@ -25,6 +25,5 @@ Kernel source tree for the Qualcomm Snapdragon 865 platform (`SM8250`, including
 
 ## Branches
 
-- `main` tracks Linux 7.3 (`v7.3.9` base + ported SM8250/OnePlus work). Develop directly on `main`. No long-lived development branches.
-- `linux-7.2` (and tag `archive/main-linux-7.2-20261217`) is a read-only archive of the previous Linux 7.2 tree; never rewrite or delete it.
-- A short-lived feature branch only for a larger, separate issue; fast-forward or merge it into `main` and delete it when done.
+- Develop directly on `main`. No long-lived branches.
+- A short-lived feature branch only for a larger, separate issue; merge it into `main` and delete it.

@@ -191,7 +191,7 @@
 			};
 		};
 	};
-
+    
 	reserved-memory {
 		removed_mem: memory@80b00000 {
 			reg = <0x0 0x80b00000 0x0 0xcd00000>;
@@ -424,7 +424,7 @@
 	qca639x: qca639x {
 		compatible = "qcom,qca6390";
 		#power-domain-cells = <0>;
-
+ 
 		vddaon-supply = <&vreg_s6a_0p95>;
 		vddpmu-supply = <&vreg_s2f_0p95>;
 		vddrfa1-supply = <&vreg_s2f_0p95>;
@@ -437,7 +437,7 @@
 		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&wlan_en_state>;
 		pinctrl-1 = <&wlan_en_sleep>;
-
+ 
 		wlan-en-gpios = <&tlmm 20 GPIO_ACTIVE_HIGH>;
 	};
 
@@ -1371,7 +1371,6 @@
                op-sink-microwatt = <10000000>;
                power-role = "dual";
                data-role = "dual";
-               try-power-role = "sink";
                self-powered;
 
                source-pdos = <PDO_FIXED(5000, 3000,

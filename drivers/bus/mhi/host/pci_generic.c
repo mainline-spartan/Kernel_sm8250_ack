@@ -13,10 +13,27 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/devcoredump.h>
+#include <linux/vmalloc.h>
+#include <linux/sizes.h>
 #include <linux/pci.h>
+#include <linux/pcie-qcom.h>
 #include <linux/pm_runtime.h>
+#include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
+
+#include "internal.h"
+
+static unsigned int recovery_mode;
+module_param(recovery_mode, uint, 0644);
+MODULE_PARM_DESC(recovery_mode,
+		 "Link recovery fallback after pci_try_reset_function fails: 0=none (default), 1=extended SBR, 2=extended SBR + qcom-pcie controller reset");
+
+static unsigned int sbr_hold_ms = 100;
+module_param(sbr_hold_ms, uint, 0644);
+MODULE_PARM_DESC(sbr_hold_ms,
+		 "Reset hold duration in ms for extended SBR / controller reset (default 100)");
 
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
@@ -1212,10 +1229,109 @@ struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
 	struct work_struct recovery_work;
+	struct work_struct rddm_work;
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool reset_on_remove;
+	spinlock_t err_lock;
+	bool failure_logged;
+	int recovery_err;
+	char recovery_state[32];
+	char last_error[192];
 };
+
+static bool mhi_pci_is_alive(struct mhi_controller *mhi_cntrl);
+
+static void mhi_pci_set_recovery_state(struct mhi_pci_device *mhi_pdev,
+				       const char *state, int err)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	mhi_pdev->recovery_err = err;
+	strscpy(mhi_pdev->recovery_state, state, sizeof(mhi_pdev->recovery_state));
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+}
+
+static void mhi_pci_emit_recovery_uevent(struct pci_dev *pdev,
+					 const char *status, int err)
+{
+	char env_status[48];
+	char env_err[32];
+	char *envp[] = { env_status, env_err, NULL };
+
+	snprintf(env_status, sizeof(env_status), "MHI_RECOVERY=%s", status);
+	snprintf(env_err, sizeof(env_err), "MHI_RECOVERY_ERR=%d", err);
+	kobject_uevent_env(&pdev->dev.kobj, KOBJ_CHANGE, envp);
+}
+
+static void mhi_pci_mark_recovered(struct mhi_pci_device *mhi_pdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	mhi_pdev->failure_logged = false;
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+
+	mhi_pci_set_recovery_state(mhi_pdev, "ok", 0);
+	mhi_pci_emit_recovery_uevent(pdev, "RECOVERED", 0);
+}
+
+static void mhi_pci_log_failure(struct mhi_pci_device *mhi_pdev,
+				  const char *source)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	struct pci_dev *bridge = pci_upstream_bridge(pdev);
+	u16 vendor = 0, lnksta = 0, lnkctl = 0, devsta = 0, sltsta = 0;
+	int vret;
+	bool alive, bridge_dllla = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	if (mhi_pdev->failure_logged) {
+		spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+		return;
+	}
+	mhi_pdev->failure_logged = true;
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+
+	vret = pci_read_config_word(pci_physfn(pdev), PCI_VENDOR_ID, &vendor);
+	alive = (!vret && vendor != (u16)~0 && vendor != 0);
+
+	if (bridge) {
+		pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta);
+		pcie_capability_read_word(bridge, PCI_EXP_LNKCTL, &lnkctl);
+		pcie_capability_read_word(bridge, PCI_EXP_DEVSTA, &devsta);
+		pcie_capability_read_word(bridge, PCI_EXP_SLTSTA, &sltsta);
+		bridge_dllla = !!(lnksta & PCI_EXP_LNKSTA_DLLLA);
+	}
+
+	dev_err(&pdev->dev,
+		"MHI failure (%s): vendor=0x%04x(rc=%d) pdev_state=%s rpm_en=%d rpm_auto=%d rpm_active=%d bridge[lnksta=0x%04x(dllla=%d,spd=%u,w=%u) lnkctl=0x%04x devsta=0x%04x sltsta=0x%04x]\n",
+		source ? source : "unknown",
+		vendor, vret, pci_power_name(pdev->current_state),
+		pm_runtime_enabled(&pdev->dev),
+		pdev->dev.power.runtime_auto,
+		pm_runtime_active(&pdev->dev),
+		lnksta, bridge_dllla,
+		(unsigned int)FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta),
+		(unsigned int)FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta),
+		lnkctl, devsta, sltsta);
+
+	mhi_log_error_regs(mhi_cntrl, source, alive && bridge_dllla);
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	snprintf(mhi_pdev->last_error, sizeof(mhi_pdev->last_error),
+		 "source=%s pm=%s dev=%s ee=%s vendor=0x%04x lnksta=0x%04x devsta=0x%04x",
+		 source ? source : "unknown",
+		 to_mhi_pm_state_str(mhi_cntrl->pm_state),
+		 mhi_state_str(mhi_cntrl->dev_state),
+		 TO_MHI_EXEC_STR(mhi_cntrl->ee),
+		 vendor, lnksta, devsta);
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+}
 
 static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
 			    void __iomem *addr, u32 *out)
@@ -1238,9 +1354,27 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 	/* Nothing to do for now */
 	switch (cb) {
 	case MHI_CB_FATAL_ERROR:
-	case MHI_CB_SYS_ERROR:
+		mhi_pci_log_failure(container_of(mhi_cntrl, struct mhi_pci_device,
+						 mhi_cntrl),
+				    "status_cb_fatal");
 		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
 		pm_runtime_forbid(&pdev->dev);
+		break;
+	case MHI_CB_SYS_ERROR:
+		mhi_pci_log_failure(container_of(mhi_cntrl, struct mhi_pci_device,
+						 mhi_cntrl),
+				    "status_cb_syserr");
+		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
+		pm_runtime_forbid(&pdev->dev);
+		break;
+	case MHI_CB_EE_RDDM:
+		mhi_pci_log_failure(container_of(mhi_cntrl, struct mhi_pci_device,
+						 mhi_cntrl),
+				    "status_cb_rddm");
+		dev_warn(&pdev->dev, "firmware crashed, collecting RAM dump\n");
+		pm_runtime_forbid(&pdev->dev);
+		schedule_work(&container_of(mhi_cntrl, struct mhi_pci_device,
+					    mhi_cntrl)->rddm_work);
 		break;
 	case MHI_CB_EE_MISSION_MODE:
 		pm_runtime_allow(&pdev->dev);
@@ -1248,6 +1382,51 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 	default:
 		break;
 	}
+}
+
+/*
+ * The modem wrote its RAM dump over BHIe into the buffer table allocated
+ * for rddm_size. Hand the result to devcoredump, which keeps it in the local
+ * sysfs attribute of the controller device and frees it when it is read back
+ * or the device goes away. The dump itself is modem RAM and stays on the
+ * device; only its size is reported to the log.
+ */
+static void mhi_pci_rddm_work(struct work_struct *work)
+{
+	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+						       rddm_work);
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	struct image_info *img = mhi_cntrl->rddm_image;
+	size_t size = 0, off = 0;
+	unsigned int i;
+	void *buf;
+	int ret;
+
+	/* Allocated in mhi_prepare_for_power_up() and may have failed */
+	if (!img)
+		return;
+
+	ret = mhi_download_rddm_image(mhi_cntrl, false);
+	if (ret) {
+		dev_err(mhi_cntrl->cntrl_dev, "RAM dump download failed: %d\n", ret);
+		return;
+	}
+
+	/* The last entry holds the vector table */
+	for (i = 0; i < img->entries - 1; i++)
+		size += img->mhi_buf[i].len;
+
+	buf = vmalloc(size);
+	if (!buf)
+		return;
+
+	for (i = 0; i < img->entries - 1; i++) {
+		memcpy(buf + off, img->mhi_buf[i].buf, img->mhi_buf[i].len);
+		off += img->mhi_buf[i].len;
+	}
+
+	dev_info(mhi_cntrl->cntrl_dev, "RAM dump of %zu bytes collected\n", size);
+	dev_coredumpv(mhi_cntrl->cntrl_dev, buf, size, GFP_KERNEL);
 }
 
 static void mhi_pci_wake_get_nop(struct mhi_controller *mhi_cntrl, bool force)
@@ -1372,6 +1551,106 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
+static int mhi_pci_extended_sbr(struct pci_dev *pdev, unsigned int hold_ms)
+{
+	struct pci_dev *bridge = pci_upstream_bridge(pdev);
+	unsigned long deadline;
+	u16 ctrl, lnksta = 0, vendor = 0;
+	int err = -ENOTTY;
+
+	if (!bridge)
+		return -ENODEV;
+
+	hold_ms = clamp(hold_ms, 10U, 5000U);
+
+	pci_dev_lock(bridge);
+	pci_dev_lock(pdev);
+
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
+
+	dev_warn(&pdev->dev,
+		 "attempting extended secondary bus reset (hold=%u ms)\n",
+		 hold_ms);
+
+	pci_cfg_access_lock(bridge);
+	pci_read_config_word(bridge, PCI_BRIDGE_CONTROL, &ctrl);
+	ctrl |= PCI_BRIDGE_CTL_BUS_RESET;
+	pci_write_config_word(bridge, PCI_BRIDGE_CONTROL, ctrl);
+
+	msleep(hold_ms);
+
+	ctrl &= ~PCI_BRIDGE_CTL_BUS_RESET;
+	pci_write_config_word(bridge, PCI_BRIDGE_CONTROL, ctrl);
+	pci_cfg_access_unlock(bridge);
+
+	/* Allow Trhfa (100 ms minimum) before polling for link/config readiness */
+	msleep(100);
+
+	deadline = jiffies + msecs_to_jiffies(1000);
+	do {
+		pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta);
+		if (lnksta & PCI_EXP_LNKSTA_DLLLA) {
+			if (!pci_read_config_word(pci_physfn(pdev),
+						  PCI_VENDOR_ID, &vendor) &&
+			    vendor != (u16)~0 && vendor != 0) {
+				err = 0;
+				break;
+			}
+		}
+		msleep(20);
+	} while (time_before(jiffies, deadline));
+
+	if (err)
+		dev_err(&pdev->dev,
+			"extended SBR failed: lnksta=0x%04x vendor=0x%04x\n",
+			lnksta, vendor);
+
+	pci_dev_unlock(pdev);
+	pci_dev_unlock(bridge);
+
+	return err;
+}
+
+static int mhi_pci_reinit_after_reset(struct mhi_pci_device *mhi_pdev)
+{
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	int err;
+
+	pci_load_saved_state(pdev, mhi_pdev->pci_state);
+	pci_restore_state(pdev);
+
+	err = pci_enable_device(pdev);
+	if (err) {
+		dev_err(&pdev->dev, "failed to re-enable PCI device: %d\n", err);
+		return err;
+	}
+	pci_set_master(pdev);
+
+	if (!mhi_pci_is_alive(mhi_cntrl)) {
+		dev_err(&pdev->dev, "device still unresponsive after link reset\n");
+		return -ENODEV;
+	}
+
+	err = mhi_prepare_for_power_up(mhi_cntrl);
+	if (err)
+		return err;
+
+	err = mhi_sync_power_up(mhi_cntrl);
+	if (err) {
+		mhi_unprepare_after_power_down(mhi_cntrl);
+		return err;
+	}
+
+	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+	if (!pdev->is_virtfn)
+		mod_timer(&mhi_pdev->health_check_timer,
+			  jiffies + HEALTH_CHECK_PERIOD);
+
+	return 0;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
@@ -1381,6 +1660,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	int err;
 
 	dev_warn(&pdev->dev, "device recovery started\n");
+	mhi_pci_log_failure(mhi_pdev, "recovery_work");
+	mhi_pci_set_recovery_state(mhi_pdev, "recovering", 0);
 
 	if (!pdev->is_virtfn)
 		timer_delete(&mhi_pdev->health_check_timer);
@@ -1415,14 +1696,59 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	if (!pdev->is_virtfn)
 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
 
+	mhi_pci_mark_recovered(mhi_pdev);
+
 	return;
 
 err_unprepare:
 	mhi_unprepare_after_power_down(mhi_cntrl);
 err_try_reset:
 	err = pci_try_reset_function(pdev);
-	if (err)
-		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
+	if (!err && test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+		mhi_pci_mark_recovered(mhi_pdev);
+		return;
+	}
+	if (!err)
+		err = -EIO;
+
+	if (recovery_mode >= 1) {
+		int sbr_err = mhi_pci_extended_sbr(pdev, sbr_hold_ms);
+
+		if (!sbr_err) {
+			sbr_err = mhi_pci_reinit_after_reset(mhi_pdev);
+			if (!sbr_err) {
+				dev_info(&pdev->dev,
+					 "Recovery completed via extended SBR\n");
+				mhi_pci_mark_recovered(mhi_pdev);
+				return;
+			}
+		}
+		err = sbr_err;
+	}
+
+	if (recovery_mode >= 2) {
+		int ctrl_err = qcom_pcie_controller_reset(pdev, sbr_hold_ms);
+
+		if (!ctrl_err) {
+			ctrl_err = mhi_pci_reinit_after_reset(mhi_pdev);
+			if (!ctrl_err) {
+				dev_info(&pdev->dev,
+					 "Recovery completed via qcom-pcie controller reset\n");
+				mhi_pci_mark_recovered(mhi_pdev);
+				return;
+			}
+		}
+		err = ctrl_err;
+	}
+
+	{
+		char state_buf[32];
+
+		snprintf(state_buf, sizeof(state_buf), "failed:%d", err);
+		mhi_pci_set_recovery_state(mhi_pdev, state_buf, err);
+	}
+	dev_err(&pdev->dev, "Recovery failed: %d (mode=%u)\n", err, recovery_mode);
+	mhi_pci_emit_recovery_uevent(pdev, "FAILED", err);
 }
 
 static void health_check(struct timer_list *t)
@@ -1437,6 +1763,7 @@ static void health_check(struct timer_list *t)
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
+		mhi_pci_log_failure(mhi_pdev, "health_check_linkdown");
 		queue_work(system_long_wq, &mhi_pdev->recovery_work);
 		return;
 	}
@@ -1504,7 +1831,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!mhi_pdev)
 		return -ENOMEM;
 
+	spin_lock_init(&mhi_pdev->err_lock);
+	strscpy(mhi_pdev->recovery_state, "ok", sizeof(mhi_pdev->recovery_state));
+	strscpy(mhi_pdev->last_error, "none", sizeof(mhi_pdev->last_error));
+
 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	INIT_WORK(&mhi_pdev->rddm_work, mhi_pci_rddm_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -1524,6 +1856,15 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->iova_start = 0;
 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(dma_data_width);
 	mhi_cntrl->fw_image = info->fw;
+	if (info == &mhi_qcom_sdx55_flashless_info) {
+		/*
+		 * RDDM is collected through a BHIe table of 512 KiB segments.
+		 * The size is the amount of modem RAM the dump may take, the
+		 * segment length is the size of one BHIe vector.
+		 */
+		mhi_cntrl->rddm_size = SZ_64M;
+		mhi_cntrl->seg_len = SZ_512K;
+	}
 	mhi_cntrl->edl_image = info->edl;
 	mhi_cntrl->no_m3 = info->no_m3;
 
@@ -1624,6 +1965,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
+	cancel_work_sync(&mhi_pdev->rddm_work);
 
 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		mhi_power_down(mhi_cntrl, true);
@@ -1710,6 +2052,7 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
+	mhi_pci_log_failure(mhi_pdev, "pci_error_detected");
 
 	if (state == pci_channel_io_perm_failure)
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -1800,8 +2143,10 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		return 0;
 
 	err = pci_enable_device(pdev);
-	if (err)
+	if (err) {
+		mhi_pci_log_failure(mhi_pdev, "runtime_resume_pci");
 		goto err_recovery;
+	}
 
 	pci_set_master(pdev);
 	pci_wake_from_d3(pdev, false);
@@ -1814,6 +2159,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	err = mhi_pm_resume(mhi_cntrl);
 	if (err) {
 		dev_err(&pdev->dev, "failed to resume device: %d\n", err);
+		mhi_pci_log_failure(mhi_pdev, "runtime_resume_m0");
 		goto err_recovery;
 	}
 
@@ -1898,6 +2244,51 @@ static const struct dev_pm_ops mhi_pci_pm_ops = {
 #endif
 };
 
+static ssize_t mhi_recovery_state_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	unsigned long flags;
+	char state[32];
+
+	if (!mhi_pdev)
+		return sysfs_emit(buf, "unknown\n");
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	strscpy(state, mhi_pdev->recovery_state, sizeof(state));
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+
+	return sysfs_emit(buf, "%s\n", state);
+}
+static DEVICE_ATTR_RO(mhi_recovery_state);
+
+static ssize_t mhi_last_error_show(struct device *dev,
+				   struct device_attribute *attr,
+				   char *buf)
+{
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	unsigned long flags;
+	char err_str[192];
+
+	if (!mhi_pdev)
+		return sysfs_emit(buf, "none\n");
+
+	spin_lock_irqsave(&mhi_pdev->err_lock, flags);
+	strscpy(err_str, mhi_pdev->last_error, sizeof(err_str));
+	spin_unlock_irqrestore(&mhi_pdev->err_lock, flags);
+
+	return sysfs_emit(buf, "%s\n", err_str);
+}
+static DEVICE_ATTR_RO(mhi_last_error);
+
+static struct attribute *mhi_pci_attrs[] = {
+	&dev_attr_mhi_recovery_state.attr,
+	&dev_attr_mhi_last_error.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mhi_pci);
+
 static struct pci_driver mhi_pci_driver = {
 	.name		= "mhi-pci-generic",
 	.id_table	= mhi_pci_id_table,
@@ -1905,6 +2296,7 @@ static struct pci_driver mhi_pci_driver = {
 	.remove		= mhi_pci_remove,
 	.shutdown	= mhi_pci_shutdown,
 	.err_handler	= &mhi_pci_err_handler,
+	.dev_groups	= mhi_pci_groups,
 	.driver.pm	= &mhi_pci_pm_ops,
 	.sriov_configure = pci_sriov_configure_simple,
 };

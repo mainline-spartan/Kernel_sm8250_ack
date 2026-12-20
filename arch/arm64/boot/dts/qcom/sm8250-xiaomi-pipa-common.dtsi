@@ -743,7 +743,7 @@
 &i2c16 {
 	clock-frequency = <400000>;
 	status = "okay";
-
+	
 	bq2597x-standalone@66 {
 		compatible = "ti,bq2597x-standalone";
 		reg = <0x66>;
@@ -1242,7 +1242,7 @@
 		bias-pull-up;
 		input-enable;
 	};
-
+	
 	aw88230_sr_int: aw88230-sr-int-state {
 		pins = "gpio92";
 		function = "gpio";
@@ -1390,8 +1390,8 @@
 };
 
 &usb_1_qmpphy {
-	vdda-phy-supply = <&vreg_l18a_0p9>;
-	vdda-pll-supply = <&vreg_l9a_1p2>;
+	vdda-phy-supply = <&vreg_l9a_1p2>;
+	vdda-pll-supply = <&vreg_l18a_0p9>;
 	orientation-switch;
 
 	status = "okay";
