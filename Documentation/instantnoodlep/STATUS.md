@@ -311,6 +311,27 @@ Note: `omnipha_sm8250_defconfig` sets `CONFIG_EFI_ZBOOT=y`, so default `make` bu
    The readback SHA-256 must match `2d041025a830a2b73dfaec3673147eb5a4234b0074eaaea9008379c866151f5c`.
 3. **Rollback:** Switch active slot to `a` (`fastboot --set-active=a && fastboot reboot`), or reflash the pre-7.3.9 `boot_b` backup (`fastboot flash boot_b boot_b-before-7.3.9.img`). If release-specific modem firmware was staged, remove `/lib/firmware/updates/7.3.9-g95e147218ca1/qcom/sdx55m/`.
 
+## Type-C hub + charger role negotiation and staged DTB fix (2026-12-20, Issue #22 — DTB unbooted)
+
+Measured on OnePlus 8 Pro IN2023 (`instantnoodlep`, `mb005`), running kernel `7.3.9-g95e147218ca1` (commit `95e147218ca1`, boot ID `6e584318-eb02-4bb9-b996-245726e24cb2`), with a USB-C hub (`214b:7250` x2, `25a4:9321`, `0bda:8152`, `14cd:2536`, `1d50:6029`) and charger attached through the hub.
+
+- **Root cause (not a 7.3.9 regression):**
+  - `arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodlep.dts` does not include `sm8250-oneplus-common.dtsi` and was missing `try-power-role = "sink";` in `&pm8150b_typec { connector { ... }; }` (unlike `sm8250-oneplus-common.dtsi`, `sm8250-xiaomi-elish-common.dtsi`, and `sm8250-xiaomi-pipa-common.dtsi`). Without it, `/sys/class/typec/port0/preferred_role` is empty, `tcpm_default_state()` falls through to `SRC_UNATTACHED`, and `tcpm_try_snk()` is always false in `SRC_ATTACH_WAIT`.
+  - When `port0` enters `SOURCE` mode, `qcom,pmic-typec` logs `vbus vsafe5v fail` because `connector` has no `vbus-supply` (downstream uses an external OTG boost rather than `pm8150b_vbus`, so `vdd-vbus` falls back to the dummy regulator and polling `TYPEC_SM_VBUS_VSAFE5V` times out). The same `vbus vsafe5v fail` appeared on `7.2.0-ga01a3d67b46e` (`boot -2` on 2026-12-08/11, `boot -3` on 2026-12-04, `boot -9` on 2026-11-29). The previous `7.3.9` boot (`boot -1`, 13:22:50 CET) enumerated the hub and charged immediately with no `vbus vsafe5v fail`.
+- **Proven userspace recovery (measured on `mb005`, `7.3.9-g95e147218ca1`):**
+  1. Force `PORT_RESET` toward sink: `echo sink | sudo tee /sys/class/typec/port0/port_type` (writes `EN_SNK_ONLY` = `0x02` to `TYPEC_MODE_CFG_REG` `0x1544`, resets `xhci-hcd`, re-enumerates hub devices, and negotiates USB PD as sink).
+  2. Wait ~3 s for enumeration and PD negotiation, then optionally restore `echo dual | sudo tee /sys/class/typec/port0/port_type` (leaves the active sink contract intact while restoring `[dual]` for future unplugs).
+  - Measured result after recovery (2026-12-20 15:00:44–15:03 CET): `port0` `power_role=source [sink]`, `data_role=[host] device`, `power_operation_mode=usb_power_delivery`, `port_type=[dual] source sink`; `bq27411-0` `status=Charging`, `current_now=+416000..+651000` µA, `voltage_now=4336000..4344000` µV; `pm8150b-charger` `online=1`, `voltage_now=4649472..4742896` µV, `current_now=970910..1216150` µA, `usb_type=[PD]`, `current_max=1500000` µA. Note: during `TAPER_CHARGE` (`1006: 04`, `1007: 28`), `pm8150b-charger/status` reports `Not charging` because `smb5_get_prop_status()` checks `VBATT_GTET_INHIBIT_BIT` first; this is separate from the Type-C role fault.
+- **Staged DTB-only boot image (unbooted pending reboot verification):**
+  - Fix adds `try-power-role = "sink";` to `connector` under `&pm8150b_typec` in `arch/arm64/boot/dts/qcom/sm8250-oneplus-instantnoodlep.dts` (verified as the sole change in the decompiled DTB via `diff -u` of `dtc` output).
+  - Reuses the verified `7.3.9-g95e147218ca1` `Image.gz` and `initramfs-deferred-mhi.zst` (no module or SDX55M firmware release change).
+  - Staging directory: `/home/user/mb005-build/newboot-7.3.9-issue22-try-sink/` (`SHA256SUMS` verified via `sha256sum -c`, `unpackbootimg` + `cmp` passed):
+    - `Image.gz`: 15,466,689 bytes, SHA-256 `28d68c3e59bb461854495fc3a08a0897b7ac0000bea06a3fea21fe1a470c6675`
+    - `sm8250-oneplus-instantnoodlep.dtb`: 144,798 bytes, SHA-256 `7abe214213f45ccacc2dd3ff282659108a849e08bfd9a7aa2c44c238d30792ba`
+    - `initramfs-deferred-mhi.zst`: 28,236,763 bytes, SHA-256 `1b6d7872fbfcfc17666b289f9de7682bda6a0dc1719ea9b210b82fe9d12b5cfb`
+    - `boot-candidate.img`: 43,859,968 bytes (10,708 x 4096-byte pages), SHA-256 `1c6b5ab960e748572b2efbed0c838238a5605a654dd44bc29c0d4a7216e30ca2`
+  - **Rollback:** `boot_a` untouched fallback (`fastboot --set-active=a && fastboot reboot`), or restore the pre-`#22` `boot_b` backup (`2026-12-20.boot-b-before-issue22.img`) / #17 `boot-candidate.img` (`2d041025a830a2b73dfaec3673147eb5a4234b0074eaaea9008379c866151f5c`).
+
 ## Known open issues
 
 - GPU devfreq thermal cooling was disabled in the kernel config; a source fix (`CONFIG_DEVFREQ_THERMAL=y`) was merged in `8cd047b96e1e` on 2026-11-21 and [#1](https://github.com/omnipha/linux-qualcomm-sm8250/issues/1) is closed; on-device verification still requires flashing the new kernel.
