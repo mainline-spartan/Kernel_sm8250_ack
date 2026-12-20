@@ -393,6 +393,7 @@ struct q6afe {
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
 	struct aprv2_ibasic_rsp_result_t result;
+	u32 vote_handle;
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
@@ -666,6 +667,10 @@ struct afe_cmd_remote_lpass_core_hw_vote_request {
 
 struct afe_cmd_remote_lpass_core_hw_devote_request {
 	uint32_t  hw_block_id;
+	uint32_t client_handle;
+} __packed;
+
+struct afe_cmd_rsp_remote_lpass_core_hw_vote_request {
 	uint32_t client_handle;
 } __packed;
 
@@ -1036,17 +1041,36 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 				wake_up(&afe->wait);
 			}
 			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			/* Not waited for; a failure is already logged above */
+			break;
 		default:
 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
 			break;
 		}
 	}
 		break;
-	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST: {
+		/*
+		 * The payload is only the client handle, which the matching
+		 * devote request has to name.
+		 */
+		const struct afe_cmd_rsp_remote_lpass_core_hw_vote_request *rsp =
+			data->payload;
+
+		if (data->payload_size >= (int)sizeof(*rsp)) {
+			afe->vote_handle = rsp->client_handle;
+			afe->result.status = 0;
+		} else {
+			dev_err(afe->dev, "short LPASS core HW vote response\n");
+			afe->result.status = 1;
+		}
+		dev_dbg(afe->dev, "LPASS core HW block %u voted, handle %u (%d bytes)\n",
+			hdr->token, afe->vote_handle, data->payload_size);
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
 		wake_up(&afe->wait);
 		break;
+	}
 	default:
 		break;
 	}
@@ -1955,6 +1979,9 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+	else
+		/* Votes are serialized by the clk prepare lock */
+		*client_handle = afe->vote_handle;
 
 	return ret;
 }
