@@ -22,6 +22,7 @@ struct q6dsp_clk {
 	int attributes;
 	int rate;
 	uint32_t handle;
+	bool voted;
 	struct clk_hw hw;
 };
 
@@ -87,9 +88,18 @@ static int clk_vote_q6dsp_block(struct clk_hw *hw)
 {
 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
+	int ret;
 
-	return cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
-				  clk_hw_get_name(&clk->hw), &clk->handle);
+	/* Without an unvote hook the first vote is kept */
+	if (clk->voted)
+		return 0;
+
+	ret = cc->desc->lpass_vote_clk(clk->dev, clk->q6dsp_clk_id,
+				       clk_hw_get_name(&clk->hw), &clk->handle);
+	if (!ret && !cc->desc->lpass_unvote_clk)
+		clk->voted = true;
+
+	return ret;
 }
 
 static void clk_unvote_q6dsp_block(struct clk_hw *hw)
@@ -97,7 +107,9 @@ static void clk_unvote_q6dsp_block(struct clk_hw *hw)
 	struct q6dsp_clk *clk = to_q6dsp_clk(hw);
 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
 
-	cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id, clk->handle);
+	if (cc->desc->lpass_unvote_clk)
+		cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id,
+					   clk->handle);
 }
 
 static const struct clk_ops clk_vote_q6dsp_ops = {

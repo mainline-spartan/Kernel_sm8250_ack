@@ -96,7 +96,12 @@ static const struct q6dsp_clk_desc q6dsp_clk_q6afe __maybe_unused = {
 	.num_clks = ARRAY_SIZE(q6afe_clks),
 	.lpass_set_clk = q6afe_set_lpass_clock,
 	.lpass_vote_clk = q6afe_vote_lpass_core_hw,
-	.lpass_unvote_clk = q6afe_unvote_lpass_core_hw,
+	/*
+	 * No unvote: the LPASS core HW votes are taken once and kept. With
+	 * the macro codecs on pm_clk, releasing them whenever audio goes idle
+	 * left an SDX55 modem unable to go online (QMI DeviceNotReady) when
+	 * the first release came while it was booting.
+	 */
 };
 
 #ifdef CONFIG_OF
