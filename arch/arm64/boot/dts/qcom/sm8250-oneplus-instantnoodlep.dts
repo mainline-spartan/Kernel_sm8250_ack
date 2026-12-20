@@ -1371,6 +1371,7 @@
                op-sink-microwatt = <10000000>;
                power-role = "dual";
                data-role = "dual";
+               try-power-role = "sink";
                self-powered;
 
                source-pdos = <PDO_FIXED(5000, 3000,
