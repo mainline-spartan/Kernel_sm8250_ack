@@ -28,6 +28,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <asm/cacheflush.h>
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
@@ -2100,6 +2101,37 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
 /* Lock for QSEECOM SCM call executions */
 static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
 
+/*
+ * Buffers shared with QSEE come from qcom_tzmem, which takes them from
+ * dma_alloc_coherent(): Linux writes them through a non-cacheable mapping,
+ * but the same memory is also mapped cacheable in the linear map, and QSEE
+ * can end up reading stale lines of that alias. On SM8250 this made app
+ * loads and sends fail at random with -EINVAL from TZ (4 of 13 loads in a
+ * test; with this maintenance 0 of 22).
+ *
+ * Before QSEE reads a buffer, invalidate the alias. Before Linux reads what
+ * QSEE wrote, clean and invalidate it.
+ */
+static void qcom_scm_qseecom_sync(void *va, size_t len, bool from_tz)
+{
+	unsigned long start;
+	phys_addr_t phys;
+
+	if (!va || !len)
+		return;
+
+	phys = qcom_tzmem_to_phys(va);
+	if (!phys || !pfn_valid(PHYS_PFN(phys)) ||
+	    !pfn_valid(PHYS_PFN(phys + len - 1)))
+		return;
+
+	start = (unsigned long)phys_to_virt(phys);
+	if (from_tz)
+		dcache_clean_inval_poc(start, start + len);
+	else
+		dcache_inval_poc(start, start + len);
+}
+
 static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 				   struct qcom_scm_qseecom_resp *res)
 {
@@ -2246,7 +2278,9 @@ static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res)
 
 		listener = qcom_scm_qseecom_listener_find(id);
 		if (listener) {
+			qcom_scm_qseecom_sync(listener->sb, listener->sb_len, true);
 			status = listener->service(listener);
+			qcom_scm_qseecom_sync(listener->sb, listener->sb_len, false);
 		} else {
 			dev_warn_once(__scm->dev,
 				      "qseecom: no listener %u registered, failing the request\n",
@@ -2571,6 +2605,7 @@ int qcom_scm_qseecom_app_load(void *img, size_t mdt_len, size_t img_len,
 
 	desc.args[2] = img_phys;
 
+	qcom_scm_qseecom_sync(img, img_len, false);
 	status = qcom_scm_qseecom_call(&desc, &res);
 	if (status)
 		return status;
@@ -2667,7 +2702,11 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 	desc.args[3] = rsp_phys;
 	desc.args[4] = rsp_size;
 
+	qcom_scm_qseecom_sync(req, req_size, false);
+	qcom_scm_qseecom_sync(rsp, rsp_size, false);
 	status = qcom_scm_qseecom_call(&desc, &res);
+	qcom_scm_qseecom_sync(req, req_size, true);
+	qcom_scm_qseecom_sync(rsp, rsp_size, true);
 	if (status)
 		return status;
 
