@@ -23,6 +23,7 @@ struct pix480_full_req {
 };
 
 static uint8_t full_buf[8 << 20];
+static int full_run_once(int video, const char *recipe, const char *out);
 
 static int full_recipe(const char *path, struct pix480_full_req *req)
 {
@@ -148,7 +149,53 @@ static int full_png(const char *path, const struct pix480_full_req *req)
 	return 0;
 }
 
+/* Optional controls from the environment: LENS/FOCUS, SENSOR/EXPOSURE/GAIN. */
+static int full_ctrl(int fd, uint32_t id, const char *name, const char *env)
+{
+	struct v4l2_queryctrl q = {.id = id};
+	struct v4l2_control c = {.id = id};
+	const char *v = getenv(env);
+
+	if (ioctl(fd, VIDIOC_QUERYCTRL, &q))
+		return 0;
+	if (v)
+		c.value = strtol(v, NULL, 0);
+	if (v && ioctl(fd, VIDIOC_S_CTRL, &c)) {
+		perror(name);
+		return 1;
+	}
+	c.value = 0;
+	ioctl(fd, VIDIOC_G_CTRL, &c);
+	printf("%s=%d [%d..%d]\n", name, c.value, q.minimum, q.maximum);
+	return 0;
+}
+
 static int full_run(int video, const char *recipe, const char *out)
+{
+	const char *lp = getenv("LENS"), *sp = getenv("SENSOR");
+	int lens = lp ? open(lp, O_RDWR | O_CLOEXEC) : -1;
+	int sens = sp ? open(sp, O_RDWR | O_CLOEXEC) : -1;
+
+	if ((lp && lens < 0) || (sp && sens < 0)) {
+		perror("control node");
+		return 1;
+	}
+	if ((lens >= 0 && full_ctrl(lens, V4L2_CID_FOCUS_ABSOLUTE, "focus", "FOCUS")) ||
+	    (sens >= 0 && (full_ctrl(sens, V4L2_CID_EXPOSURE, "exposure", "EXPOSURE") ||
+			   full_ctrl(sens, V4L2_CID_ANALOGUE_GAIN, "gain", "GAIN"))))
+		return 1;
+	if (lens >= 0)
+		usleep(100000);	/* let the lens settle */
+	int ret = full_run_once(video, recipe, out);
+
+	if (lens >= 0)
+		close(lens);
+	if (sens >= 0)
+		close(sens);
+	return ret;
+}
+
+static int full_run_once(int video, const char *recipe, const char *out)
 {
 	static struct pix480_full_req req;
 	static const char *const label[16] = {
