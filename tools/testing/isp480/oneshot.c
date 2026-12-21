@@ -12,10 +12,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
 static uint16_t frame[2048 * 1536];
+static uint16_t reference[2048 * 1536];
 static struct media_entity_desc e[5];
 static const char *const names[] = {
 	"ov64b ", "msm_csiphy2", "msm_csid0", "msm_vfe0_rdi0", "msm_vfe0_video0"
@@ -70,6 +72,48 @@ static int node(int n)
 	return -1;
 }
 
+static int measure(const char *label)
+{
+	unsigned int lo = 65535, hi = 0;
+	uint64_t sum = 0, edge = 0, squares = 0;
+	const unsigned int n = 2048 * 1536;
+
+	for (unsigned int i = 0; i < n; i++) {
+		unsigned int v = frame[i];
+
+		if (v > hi)
+			hi = v;
+		if (v < lo)
+			lo = v;
+		sum += v;
+		squares += v * v;
+		if (i % 2048 >= 2)
+			edge += v > frame[i - 2] ? v - frame[i - 2] : frame[i - 2] - v;
+	}
+	double mean = (double)sum / n;
+
+	printf("%s 2048x1536 min=%u max=%u mean=%.2f var=%.2f edge=%.2f\n",
+	       label, lo, hi, mean, (double)squares / n - mean * mean, (double)edge / n);
+	return hi > 1023 || hi == lo;
+}
+
+static int rdi_window(int fd, const struct v4l2_plane *p)
+{
+	unsigned char *base = mmap(NULL, p->length, PROT_READ, MAP_SHARED, fd, p->m.mem_offset);
+
+	if (base == MAP_FAILED)
+		return 1;
+	for (unsigned int y = 0; y < 1536; y++) {
+		unsigned char *src = base + (966 + y) * 5792 + 1610;
+
+		for (unsigned int x = 0; x < 2048; x += 4, src += 5)
+			for (unsigned int j = 0; j < 4; j++)
+				frame[y * 2048 + x + j] = (src[j] << 2) | ((src[4] >> (2 * j)) & 3);
+	}
+	munmap(base, p->length);
+	return measure("RDI");
+}
+
 /* Test the ordinary HAL capture format without retaining any images. */
 static int rdi_check(int fd)
 {
@@ -112,7 +156,8 @@ static int rdi_check(int fd)
 					.length = 1, .m.planes = &plane};
 		if (poll(&wait, 1, 2000) <= 0 || !(wait.revents & POLLIN) ||
 		    ioctl(fd, VIDIOC_DQBUF, &b) || (b.flags & V4L2_BUF_FLAG_ERROR) ||
-		    plane.bytesused != 5792 * 3468 || ioctl(fd, VIDIOC_QBUF, &b)) {
+		    plane.bytesused != 5792 * 3468 || (i == 2 && rdi_window(fd, &plane)) ||
+		    ioctl(fd, VIDIOC_QBUF, &b)) {
 			fprintf(stderr, "RDI failed at frame %u (%u bytes)\n", i, plane.bytesused);
 			goto stop;
 		}
@@ -129,6 +174,30 @@ release:
 	return ret;
 }
 
+/* Compare successive exposures in memory. Report no pixel values or images. */
+static void compare(void)
+{
+	double x = 0, y = 0, xx = 0, yy = 0, xy = 0, abs_err = 0;
+	const unsigned int n = 2048 * 1536;
+
+	for (unsigned int i = 0; i < n; i++) {
+		double a = reference[i], b = frame[i];
+
+		x += a;
+		y += b;
+		xx += a * a;
+		yy += b * b;
+		xy += a * b;
+		abs_err += a > b ? a - b : b - a;
+	}
+	double cov = n * xy - x * y;
+	double denom = (n * xx - x * x) * (n * yy - y * y);
+
+	if (denom > 0)
+		printf("RDI vs PIX Pearson=%.6f MAE=%.3f\n", cov / __builtin_sqrt(denom),
+		       abs_err / n);
+}
+
 int main(int argc, char **argv)
 {
 	struct media_link_desc route[2] = {};
@@ -136,7 +205,7 @@ int main(int argc, char **argv)
 	int sub[4] = {-1, -1, -1, -1};
 	int fd = discover(), video = -1, links = 0, changed = 0, result = 1;
 	uint64_t dest = (uintptr_t)frame;
-	unsigned int lo = 1024, hi = 0;
+
 
 	if (fd < 0 || (video = node(4)) < 0) {
 		perror("discover");
@@ -147,8 +216,9 @@ int main(int argc, char **argv)
 		result = 0;
 		goto out;
 	}
-	if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--rdi"))) {
-		fprintf(stderr, "Use --probe, --rdi or --capture\n");
+	if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--rdi") &&
+			  strcmp(argv[1], "--compare"))) {
+		fprintf(stderr, "Use --probe, --rdi, --capture or --compare\n");
 		goto out;
 	}
 	for (int i = 1; i <= 2; i++) {
@@ -202,18 +272,19 @@ int main(int argc, char **argv)
 		result = rdi_check(video);
 		goto out;
 	}
+	if (!strcmp(argv[1], "--compare")) {
+		if (rdi_check(video))
+			goto out;
+		memcpy(reference, frame, sizeof(frame));
+		memset(frame, 0, sizeof(frame));
+	}
 	if (ioctl(video, _IOW('V', BASE_VIDIOC_PRIVATE + 17, __u64), &dest)) {
 		perror("RAW_DUMP");
 		goto out;
 	}
-	for (size_t i = 0; i < sizeof(frame) / 2; i++) {
-		if (frame[i] > hi)
-			hi = frame[i];
-		if (frame[i] < lo)
-			lo = frame[i];
-	}
-	printf("RAW_DUMP 2048x1536 min=%u max=%u\n", lo, hi);
-	result = hi > 1023 || hi == lo;
+	result = measure("RAW_DUMP");
+	if (!result && !strcmp(argv[1], "--compare"))
+		compare();
 out:
 	for (int i = changed - 1; i >= 0; i--)
 		if (ioctl(sub[i], VIDIOC_SUBDEV_S_FMT, &old[i]))

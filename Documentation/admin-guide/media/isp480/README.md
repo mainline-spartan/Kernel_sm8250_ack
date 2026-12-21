@@ -9,7 +9,7 @@ Branch `rmx3371-ack-7.3-isp480` starts at ACK device commit `f9fdb7a55`. Worktre
 
 ## Decision
 
-Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. Phase 2 adds a compiled RAW_DUMP backend with simulated MMIO tests. The Phase 3 diagnostic is opt-in. The Android camera provider stays on RDI. No hardware capture, zoom, autofocus change or image-quality improvement is claimed.
+Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. Phase 2 adds a compiled RAW_DUMP backend with simulated MMIO tests. The Phase 3 diagnostic is opt-in. The Android camera provider stays on RDI. Single-frame RAW_DUMP was verified on the phone in Phase 3. Zoom, autofocus and Android preview processing are unchanged.
 
 [Register inventory, output limits and violation decoder](registers.md) includes the full and Lite tables. Addresses are byte offsets relative to each named hardware block. A diagnostic ID is not a register address. A downstream maximum of -1 gives no usable bound. The index records named fields available in the referenced headers, not undocumented silicon. See [CAMSS architecture](https://docs.kernel.org/admin-guide/media/qcom_camss.html) for terminology and [original SM8250 series](https://www.spinics.net/lists/linux-media/msg194006.html) for background. Device-specific conclusions below use the local sources.
 
@@ -96,7 +96,7 @@ make ARCH=arm64 LLVM=1 O="$O/out" rmx3371_defconfig
 make ARCH=arm64 LLVM=1 O="$O/out" -j4 "$C/"
 ```
 
-## Hardware milestones and merge criteria
+## Original hardware milestones and merge criteria (see Phase 3 for current results)
 
 1. Establish the live PP input mux, RAW tap selector, IPP halt protocol, update mask, DMA packer and error handling from matching references. Keep unsupported routes unavailable. Retain RDI as default. First test the IRQ filtering independently across all four cameras, including repeated stream off/on.
 2. Add explicit full-only IPP negotiation and a dedicated logical PIX output. Start with exclusive ownership of CSID0 and IFE0. Power VFE before CSID as required by ACK. Confirm ICC votes, clock rates and buffers before enabling input. Instrument IRQ banks, measured dimensions, sequence, timeout and overflow counters. Quiesce input, drain writes and synchronize interrupts before freeing mappings on any failure.

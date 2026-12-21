@@ -147,7 +147,7 @@ int main(void)
 	assert(latched && V(0x30) == 0x10 && V(0x2660) == 0x101);
 	assert(V(0x2680) == 0x14017f && V(0x4260) == 0xc01);
 	assert(V(0x4268) == 2047 && V(0x426c) == 1535);
-	assert(V(0x4270) == 0x3ff0000 && V(0x4274) == 6);
+	assert(V(0x4270) == 0x3fff0000 && V(0x4274) == 6);
 	assert(raw480_done(&raw, BIT(9), false));
 	assert(!raw480_halt(&raw));
 	puts("PASS CAMIFRaw tap, crop, clamp, PP latch before resume");

@@ -88,6 +88,12 @@ static int raw480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	ret = v4l2_subdev_call(sensor, video, s_stream, 1);
 	if (!ret) {
 		ret = raw480_wait(vfe, &raw);
+		/* A boundary halt needs SOF/EOF from a still-running source. */
+		stop = raw480_halt(&raw);
+		if (stop)
+			dev_err(vfe->camss->dev, "PIX live halt failed %d\n", stop);
+		if (!ret)
+			ret = stop;
 		stop = v4l2_subdev_call(sensor, video, s_stream, 0);
 		if (!ret)
 			ret = stop;

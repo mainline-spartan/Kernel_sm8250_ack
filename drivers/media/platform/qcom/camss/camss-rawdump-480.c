@@ -177,11 +177,14 @@ static int raw480_camif(struct vfe_device *vfe)
 	writel(~0U, base + 0x267c);
 	writel((20U << 16) | ((RAW_HEIGHT - 1) / 4), base + 0x2680);
 
-	/* Pixel raw crop/round/clamp block. No second crop or reduction. */
+	/*
+	 * Clamp before WM10 packing. A 10-bit ceiling here clips RAW10
+	 * to 63 on Titan 480. Keep all 14 internal bits, no extra shift.
+	 */
 	writel(0xc01, base + 0x4260);
 	writel(RAW_WIDTH - 1, base + 0x4268);
 	writel(RAW_HEIGHT - 1, base + 0x426c);
-	writel(1023U << 16, base + 0x4270);
+	writel(16383U << 16, base + 0x4270);
 	writel(6, base + 0x4274);
 	writel(0x3ffffff, base + 0xaa08);
 	return 0;
