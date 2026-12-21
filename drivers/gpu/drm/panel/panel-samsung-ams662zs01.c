@@ -7,6 +7,13 @@
  * (dsi-panel-oplus21623-samsung-ams662zs01-1080-2400-dsc-cmd.dtsi), initial
  * driver generated with linux-mdss-dsi-panel-driver-generator.
  *
+ * High brightness mode (HBM) lights the optical fingerprint sensor. Besides
+ * the backlight, it is exposed through the interfaces of the vendor display
+ * driver that fingerprint HALs use: /sys/kernel/oplus_display/hbm and
+ * oplus_brightness, and the HBM, dim layer HBM and finger press ioctls of
+ * /dev/oplus_display. With the dim layer armed, a finger press over the
+ * sensor turns HBM on until the finger lifts.
+ *
  * The vendor timings only differ in the frame rate register (0x60):
  * 0x08 = 120 Hz, 0x00 = 60 Hz. Command mode panels cannot switch modes at
  * runtime through DRM yet, so the mode is picked with a module parameter.
@@ -14,10 +21,17 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/kobject.h>
+#include <linux/kstrtox.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
 
 #include <video/mipi_display.h>
 
@@ -34,6 +48,12 @@ MODULE_PARM_DESC(mode, "Panel mode: 0=1080x2400@60, 1=1080x2400@120 (default)");
 
 #define AMS662ZS01_MAX_BRIGHTNESS	2047	/* 4095 = HBM, not exposed */
 #define AMS662ZS01_DEFAULT_BRIGHTNESS	400
+
+/* /dev/oplus_display ioctls (vendor oplus_display_panel.h) */
+#define OPLUS_PANEL_IOCTL_SET_HBM		_IOW('o', 0x0f, unsigned int)
+#define OPLUS_PANEL_IOCTL_GET_HBM		_IOWR('o', 0x10, unsigned int)
+#define OPLUS_PANEL_IOCTL_SET_DIMLAYER_HBM	_IOW('o', 0x1f, unsigned int)
+#define OPLUS_PANEL_IOCTL_SET_FP_PRESS		_IOW('o', 0x29, unsigned int)
 
 struct ams662zs01_desc {
 	struct drm_display_mode mode;
@@ -76,7 +96,14 @@ struct ams662zs01 {
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *enable_gpio;
+	struct mutex hbm_lock;	/* on, hbm and the DCS sent for them */
+	bool on;
+	bool hbm;
+	bool fp_armed;		/* dim layer HBM: a finger press turns HBM on */
 };
+
+/* The panel behind the vendor-compatible /sys/kernel/oplus_display nodes */
+static struct ams662zs01 *ams662zs01_oplus;
 
 static const struct regulator_bulk_data ams662zs01_supplies[] = {
 	{ .supply = "vddio" },	/* 1.8 V */
@@ -172,6 +199,215 @@ static int ams662zs01_off(struct ams662zs01 *ctx)
 	return dsi_ctx.accum_err;
 }
 
+/*
+ * qcom,mdss-dsi-hbm-on-command / -hbm-off-command (HS mode). 0x53 0xe0 enters
+ * HBM and 0x51 then takes the 12-bit HBM level; 0x91/0x90 switch the ELVSS
+ * setting with it. Leaving HBM restores the backlight level.
+ */
+static int ams662zs01_send_hbm(struct ams662zs01 *ctx, bool on)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u16 level = backlight_get_brightness(ctx->panel.backlight);
+	int ret;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	if (on) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					     0x07, 0xff);
+		mipi_dsi_msleep(&dsi_ctx, 10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91, 0x02, 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x90);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x1c);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					     0xe0);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					     0x0f, 0xff);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					     0x20);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					     0x07, 0xff);
+		mipi_dsi_msleep(&dsi_ctx, 10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91, 0x02, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0x90);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x18);
+	}
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+
+	ret = dsi_ctx.accum_err;
+	if (!ret && !on)
+		ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	return ret;
+}
+
+static int ams662zs01_set_hbm(struct ams662zs01 *ctx, bool on)
+{
+	int ret = 0;
+
+	mutex_lock(&ctx->hbm_lock);
+	if (!ctx->on)
+		ret = -ENODEV;
+	else if (ctx->hbm != on) {
+		ret = ams662zs01_send_hbm(ctx, on);
+		if (!ret)
+			ctx->hbm = on;
+	}
+	mutex_unlock(&ctx->hbm_lock);
+
+	return ret;
+}
+
+static ssize_t hbm_show(struct kobject *kobj, struct kobj_attribute *attr,
+			char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(ams662zs01_oplus->hbm));
+}
+
+static ssize_t hbm_store(struct kobject *kobj, struct kobj_attribute *attr,
+			 const char *buf, size_t count)
+{
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	ret = ams662zs01_set_hbm(ams662zs01_oplus, val);
+	return ret ? ret : count;
+}
+
+static ssize_t oplus_brightness_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	struct backlight_device *bl = ams662zs01_oplus->panel.backlight;
+
+	return sysfs_emit(buf, "%d\n", bl->props.brightness);
+}
+
+static ssize_t oplus_brightness_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct backlight_device *bl = ams662zs01_oplus->panel.backlight;
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	ret = backlight_device_set_brightness(bl, val);
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute ams662zs01_hbm_attr = __ATTR_RW_MODE(hbm, 0664);
+static struct kobj_attribute ams662zs01_oplus_brightness_attr =
+	__ATTR_RW_MODE(oplus_brightness, 0664);
+
+static struct attribute *ams662zs01_oplus_attrs[] = {
+	&ams662zs01_hbm_attr.attr,
+	&ams662zs01_oplus_brightness_attr.attr,
+	NULL
+};
+
+static const struct attribute_group ams662zs01_oplus_group = {
+	.attrs = ams662zs01_oplus_attrs,
+};
+
+static long ams662zs01_oplus_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
+{
+	struct ams662zs01 *ctx = ams662zs01_oplus;
+	unsigned int __user *uval = (unsigned int __user *)arg;
+	unsigned int val;
+	bool hbm;
+
+	switch (cmd) {
+	case OPLUS_PANEL_IOCTL_GET_HBM:
+		return put_user(READ_ONCE(ctx->hbm), uval);
+	case OPLUS_PANEL_IOCTL_SET_HBM:
+	case OPLUS_PANEL_IOCTL_SET_DIMLAYER_HBM:
+	case OPLUS_PANEL_IOCTL_SET_FP_PRESS:
+		break;
+	default:
+		return -ENOTTY;
+	}
+
+	if (get_user(val, uval))
+		return -EFAULT;
+
+	switch (cmd) {
+	case OPLUS_PANEL_IOCTL_SET_HBM:
+		return ams662zs01_set_hbm(ctx, val);
+	case OPLUS_PANEL_IOCTL_SET_DIMLAYER_HBM:
+		WRITE_ONCE(ctx->fp_armed, val);
+		/* Disarming also ends HBM left on by a press */
+		return val ? 0 : ams662zs01_set_hbm(ctx, false);
+	default:	/* OPLUS_PANEL_IOCTL_SET_FP_PRESS */
+		hbm = val && READ_ONCE(ctx->fp_armed);
+		return ams662zs01_set_hbm(ctx, hbm);
+	}
+}
+
+static const struct file_operations ams662zs01_oplus_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = ams662zs01_oplus_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice ams662zs01_oplus_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "oplus_display",
+	.fops = &ams662zs01_oplus_fops,
+};
+
+static void ams662zs01_oplus_remove(void *data)
+{
+	struct kobject *kobj = data;
+
+	misc_deregister(&ams662zs01_oplus_misc);
+	sysfs_remove_group(kobj, &ams662zs01_oplus_group);
+	kobject_put(kobj);
+	ams662zs01_oplus = NULL;
+}
+
+static int ams662zs01_oplus_add(struct device *dev, struct ams662zs01 *ctx)
+{
+	struct kobject *kobj;
+	int ret;
+
+	if (ams662zs01_oplus)
+		return 0;
+
+	kobj = kobject_create_and_add("oplus_display", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+
+	ams662zs01_oplus = ctx;
+	ret = sysfs_create_group(kobj, &ams662zs01_oplus_group);
+	if (ret)
+		goto err_put;
+
+	ret = misc_register(&ams662zs01_oplus_misc);
+	if (ret) {
+		sysfs_remove_group(kobj, &ams662zs01_oplus_group);
+		goto err_put;
+	}
+
+	return devm_add_action_or_reset(dev, ams662zs01_oplus_remove, kobj);
+
+err_put:
+	kobject_put(kobj);
+	ams662zs01_oplus = NULL;
+	return ret;
+}
+
 static void ams662zs01_power_off(struct ams662zs01 *ctx)
 {
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
@@ -214,6 +450,10 @@ static int ams662zs01_enable(struct drm_panel *panel)
 	/* qcom,mdss-dsi-post-on-backlight */
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 
+	mutex_lock(&ctx->hbm_lock);
+	ctx->on = !dsi_ctx.accum_err;
+	mutex_unlock(&ctx->hbm_lock);
+
 	return dsi_ctx.accum_err;
 }
 
@@ -222,6 +462,12 @@ static int ams662zs01_unprepare(struct drm_panel *panel)
 	struct ams662zs01 *ctx = to_ams662zs01(panel);
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
+
+	/* The panel forgets HBM when it powers off */
+	mutex_lock(&ctx->hbm_lock);
+	ctx->on = false;
+	ctx->hbm = false;
+	mutex_unlock(&ctx->hbm_lock);
 
 	ret = ams662zs01_off(ctx);
 	if (ret < 0)
@@ -250,19 +496,29 @@ static const struct drm_panel_funcs ams662zs01_panel_funcs = {
 static int ams662zs01_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct ams662zs01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	int ret = 0;
+
+	mutex_lock(&ctx->hbm_lock);
+
+	/* In HBM the level is held; leaving HBM applies the current one */
+	if (ctx->hbm)
+		goto out;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	/* 0x51 takes the 11/12-bit value big endian */
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 	if (ret < 0)
-		return ret;
+		goto out;
+	ret = 0;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	return 0;
+out:
+	mutex_unlock(&ctx->hbm_lock);
+	return ret;
 }
 
 static const struct backlight_ops ams662zs01_bl_ops = {
@@ -299,6 +555,7 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 		return PTR_ERR(ctx);
 
 	ctx->desc = &ams662zs01_descs[mode];
+	mutex_init(&ctx->hbm_lock);
 
 	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(ams662zs01_supplies),
 					    ams662zs01_supplies, &ctx->supplies);
@@ -351,6 +608,10 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 
 	dev_info(dev, "Using mode %ux%u@%d\n", ctx->desc->mode.hdisplay,
 		 ctx->desc->mode.vdisplay, drm_mode_vrefresh(&ctx->desc->mode));
+
+	ret = ams662zs01_oplus_add(dev, ctx);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to add oplus_display nodes\n");
 
 	return devm_mipi_dsi_attach(dev, dsi);
 }
