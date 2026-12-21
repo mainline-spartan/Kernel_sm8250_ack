@@ -100,9 +100,8 @@ def write(outdir, g, gains):
         f.write(f"reg 0x3660 {cfg:#x}\n")
 
 
-def flat(raw, g, strength):
+def flat(raw, g, strength, W=2048, H=1536):
     """Per-channel grid gains from a BGGR 16-bit dump; G normalised to the centre."""
-    W, H = 2048, 1536
     d = open(raw, "rb").read(W * H * 2)
     px = struct.unpack(f"<{W * H}H", d)
     # BGGR: (0,0) B, (0,1) Gb, (1,0) Gr, (1,1) R; channel images are w x h.
@@ -151,7 +150,9 @@ def main():
         write(sys.argv[2], g, gains)
     elif sys.argv[1] == "flat":
         s = float(sys.argv[4]) if len(sys.argv) > 4 else 1.0
-        gains = flat(sys.argv[3], g, s)
+        W, H = (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) > 6 else (2048, 1536)
+        g = blocks(W, H)
+        gains = flat(sys.argv[3], g, s, W, H)
         for c in range(4):
             print(c, " ".join(f"{v:.2f}" for v in (gains[c][0][0], gains[c][6][8], gains[c][12][16])))
         write(sys.argv[2], g, gains)
