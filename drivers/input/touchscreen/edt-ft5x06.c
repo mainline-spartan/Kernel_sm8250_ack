@@ -25,6 +25,7 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
@@ -33,6 +34,8 @@
 #include <linux/uaccess.h>
 
 #include <linux/unaligned.h>
+
+#include <drm/drm_panel.h>
 
 #define WORK_REGISTER_THRESHOLD		0x00
 #define WORK_REGISTER_REPORT_RATE	0x08
@@ -94,6 +97,27 @@ enum edt_ver {
 	GENERIC_FT,
 };
 
+/*
+ * FocalTech FT3658U: gestures while the panel is off. With 0xd0 set the chip
+ * stops reporting touches and raises its interrupt for the gestures enabled
+ * in 0xd1/0xd2/0xd6, and for a finger on the under-display fingerprint area
+ * when bit 1 of 0xcf is set. 0xd3 then holds the gesture id, 0xe1 the
+ * fingerprint area state. From the vendor driver (focal_drivers_ft3658u.c).
+ */
+#define FT3658U_REG_FOD_EN		0xcf
+#define FT3658U_FOD_EN_DETECT		BIT(1)
+#define FT3658U_REG_GESTURE_EN		0xd0
+#define FT3658U_REG_GESTURE_CFG1	0xd1
+#define FT3658U_GESTURE_CFG1_DOUBLE_TAP	BIT(4)
+#define FT3658U_REG_GESTURE_CFG2	0xd2
+#define FT3658U_REG_GESTURE_OUT		0xd3
+#define FT3658U_GESTURE_OUT_LEN		26
+#define FT3658U_REG_GESTURE_CFG4	0xd6
+#define FT3658U_REG_FOD_INFO		0xe1
+#define FT3658U_FOD_INFO_LEN		9
+#define FT3658U_GESTURE_DOUBLE_TAP	0x24
+#define FT3658U_GESTURE_FINGERPRINT	0x26
+
 struct edt_reg_addr {
 	int reg_threshold;
 	int reg_report_rate;
@@ -146,10 +170,184 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+
+	/* FT3658U gestures while the panel is off */
+	bool has_gestures;
+	bool double_tap_enable;
+	bool fod_wake_enable;
+	bool gesture_mode;
+	bool fod_down;
+	/* Finger on the fingerprint area, read through fod_state */
+	bool fod_pressed;
+	u16 fod_x, fod_y;
+	struct drm_panel_follower panel_follower;
+	struct wakeup_source *gesture_ws;
+};
+
+static int edt_ft3658u_enter_gestures(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct regmap *map = tsdata->regmap;
+	unsigned int val;
+	int error, i;
+
+	error = regmap_read(map, FT3658U_REG_FOD_EN, &val);
+	if (error)
+		return error;
+	if (tsdata->fod_wake_enable)
+		val |= FT3658U_FOD_EN_DETECT;
+	else
+		val &= ~FT3658U_FOD_EN_DETECT;
+	error = regmap_write(map, FT3658U_REG_FOD_EN, val);
+	if (error)
+		return error;
+
+	/* The vendor driver retries: the chip can miss the first writes. */
+	for (i = 0; i < 5; i++) {
+		regmap_write(map, FT3658U_REG_GESTURE_CFG1,
+			     tsdata->double_tap_enable ?
+			     FT3658U_GESTURE_CFG1_DOUBLE_TAP : 0);
+		regmap_write(map, FT3658U_REG_GESTURE_CFG2, 0);
+		regmap_write(map, FT3658U_REG_GESTURE_CFG4, 0);
+		regmap_write(map, FT3658U_REG_GESTURE_EN, 1);
+		usleep_range(1000, 2000);
+		if (!regmap_read(map, FT3658U_REG_GESTURE_EN, &val) && val == 1)
+			return 0;
+	}
+	return -EIO;
+}
+
+static void edt_ft3658u_leave_gestures(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct regmap *map = tsdata->regmap;
+	unsigned int val;
+
+	regmap_write(map, FT3658U_REG_GESTURE_EN, 0);
+	if (!regmap_read(map, FT3658U_REG_FOD_EN, &val))
+		regmap_write(map, FT3658U_REG_FOD_EN, val & ~FT3658U_FOD_EN_DETECT);
+}
+
+static void edt_ft3658u_set_fod_pressed(struct edt_ft5x06_ts_data *tsdata,
+					bool pressed)
+{
+	if (tsdata->fod_pressed == pressed)
+		return;
+	tsdata->fod_pressed = pressed;
+	sysfs_notify(&tsdata->client->dev.kobj, NULL, "fod_state");
+}
+
+/* Called with tsdata->mutex held. */
+static void edt_ft3658u_update_gesture_mode(struct edt_ft5x06_ts_data *tsdata,
+					    bool panel_off)
+{
+	struct device *dev = &tsdata->client->dev;
+	bool want = panel_off &&
+		    (tsdata->double_tap_enable || tsdata->fod_wake_enable);
+	int error;
+
+	if (want) {
+		error = edt_ft3658u_enter_gestures(tsdata);
+		if (error) {
+			dev_warn(dev, "failed to enter gesture mode: %d\n", error);
+			want = false;
+		}
+	} else if (tsdata->gesture_mode) {
+		edt_ft3658u_leave_gestures(tsdata);
+	}
+
+	if (want != tsdata->gesture_mode) {
+		if (want)
+			enable_irq_wake(tsdata->client->irq);
+		else
+			disable_irq_wake(tsdata->client->irq);
+		tsdata->gesture_mode = want;
+		tsdata->fod_down = false;
+		edt_ft3658u_set_fod_pressed(tsdata, false);
+		dev_dbg(dev, "gesture mode %s\n", want ? "on" : "off");
+	}
+}
+
+/* An interrupt in gesture mode: wake the system for an enabled gesture. */
+static void edt_ft3658u_gesture_irq(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	struct regmap *map = tsdata->regmap;
+	u8 buf[FT3658U_GESTURE_OUT_LEN], fod[FT3658U_FOD_INFO_LEN];
+	unsigned int en;
+	bool wake = false;
+
+	if (regmap_read(map, FT3658U_REG_GESTURE_EN, &en) || en != 1)
+		return;
+	if (regmap_bulk_read(map, FT3658U_REG_GESTURE_OUT, buf, sizeof(buf)))
+		return;
+
+	switch (buf[0]) {
+	case FT3658U_GESTURE_DOUBLE_TAP:
+		wake = tsdata->double_tap_enable;
+		break;
+	case FT3658U_GESTURE_FINGERPRINT:
+		if (regmap_bulk_read(map, FT3658U_REG_FOD_INFO, fod, sizeof(fod)) ||
+		    fod[1] != FT3658U_GESTURE_FINGERPRINT)
+			break;
+		/*
+		 * fod[8]: 0 = finger down, 1 = finger up. No wake key: the doze
+		 * UDFPS sensor polls fod_state and shows the fingerprint icon.
+		 */
+		if (fod[8] == 0 && !tsdata->fod_down) {
+			tsdata->fod_down = true;
+			if (tsdata->fod_wake_enable) {
+				tsdata->fod_x = get_unaligned_be16(&fod[4]);
+				tsdata->fod_y = get_unaligned_be16(&fod[6]);
+				__pm_wakeup_event(tsdata->gesture_ws, 1000);
+				edt_ft3658u_set_fod_pressed(tsdata, true);
+			}
+		} else if (fod[8] == 1) {
+			tsdata->fod_down = false;
+			edt_ft3658u_set_fod_pressed(tsdata, false);
+		}
+		break;
+	}
+
+	dev_dbg(dev, "gesture 0x%02x%s\n", buf[0], wake ? ", waking" : "");
+	if (!wake)
+		return;
+
+	__pm_wakeup_event(tsdata->gesture_ws, 1000);
+	input_report_key(tsdata->input, KEY_WAKEUP, 1);
+	input_sync(tsdata->input);
+	input_report_key(tsdata->input, KEY_WAKEUP, 0);
+	input_sync(tsdata->input);
+}
+
+static int edt_ft3658u_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+
+	mutex_lock(&tsdata->mutex);
+	edt_ft3658u_update_gesture_mode(tsdata, false);
+	mutex_unlock(&tsdata->mutex);
+	return 0;
+}
+
+static int edt_ft3658u_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+
+	mutex_lock(&tsdata->mutex);
+	edt_ft3658u_update_gesture_mode(tsdata, true);
+	mutex_unlock(&tsdata->mutex);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs edt_ft3658u_panel_follower_funcs = {
+	.panel_prepared = edt_ft3658u_panel_prepared,
+	.panel_unpreparing = edt_ft3658u_panel_unpreparing,
 };
 
 struct edt_i2c_chip_data {
 	int  max_support_points;
+	bool panel_off_gestures;
 };
 
 static const struct regmap_config edt_ft5x06_i2c_regmap_config = {
@@ -302,6 +500,11 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	u8 rdbuf[63];
 	int i, type, x, y, id;
 	int error;
+
+	if (tsdata->gesture_mode) {
+		edt_ft3658u_gesture_irq(tsdata);
+		return IRQ_HANDLED;
+	}
 
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
@@ -554,7 +757,81 @@ static ssize_t crc_errors_show(struct device *dev,
 
 static DEVICE_ATTR_RO(crc_errors);
 
+static ssize_t edt_ft3658u_gesture_store(struct device *dev, const char *buf,
+					 size_t count, bool *field)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+	bool val;
+	int error;
+
+	if (!tsdata->has_gestures)
+		return -EOPNOTSUPP;
+	error = kstrtobool(buf, &val);
+	if (error)
+		return error;
+
+	mutex_lock(&tsdata->mutex);
+	*field = val;
+	/* Already in gesture mode, so the panel is off: apply now. */
+	if (tsdata->gesture_mode)
+		edt_ft3658u_update_gesture_mode(tsdata, true);
+	mutex_unlock(&tsdata->mutex);
+	return count;
+}
+
+static ssize_t double_tap_enable_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", tsdata->double_tap_enable);
+}
+
+static ssize_t double_tap_enable_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return edt_ft3658u_gesture_store(dev, buf, count,
+					 &tsdata->double_tap_enable);
+}
+static DEVICE_ATTR_RW(double_tap_enable);
+
+static ssize_t fod_wake_enable_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", tsdata->fod_wake_enable);
+}
+
+static ssize_t fod_wake_enable_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return edt_ft3658u_gesture_store(dev, buf, count,
+					 &tsdata->fod_wake_enable);
+}
+static DEVICE_ATTR_RW(fod_wake_enable);
+
+/* "x,y,pressed": finger on the fingerprint area while the panel is off. */
+static ssize_t fod_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u,%u,%d\n", tsdata->fod_x, tsdata->fod_y,
+			  tsdata->fod_pressed);
+}
+static DEVICE_ATTR_RO(fod_state);
+
 static struct attribute *edt_ft5x06_attrs[] = {
+	&dev_attr_double_tap_enable.attr,
+	&dev_attr_fod_wake_enable.attr,
+	&dev_attr_fod_state.attr,
 	&edt_ft5x06_attr_gain.dattr.attr,
 	&edt_ft5x06_attr_offset.dattr.attr,
 	&edt_ft5x06_attr_offset_x.dattr.attr,
@@ -1157,6 +1434,8 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	}
 
 	tsdata->max_support_points = chip_data->max_support_points;
+	tsdata->has_gestures = chip_data->panel_off_gestures &&
+			       drm_is_panel_follower(&client->dev);
 
 	tsdata->vcc = devm_regulator_get(&client->dev, "vcc");
 	if (IS_ERR(tsdata->vcc))
@@ -1321,9 +1600,27 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 	}
 
+	if (tsdata->has_gestures)
+		input_set_capability(input, EV_KEY, KEY_WAKEUP);
+
 	error = input_register_device(input);
 	if (error)
 		return error;
+
+	if (tsdata->has_gestures) {
+		tsdata->gesture_ws = wakeup_source_register(&client->dev,
+							    "edt-ft5x06-gesture");
+		if (!tsdata->gesture_ws)
+			return -ENOMEM;
+		tsdata->panel_follower.funcs = &edt_ft3658u_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(&client->dev,
+						    &tsdata->panel_follower);
+		if (error) {
+			wakeup_source_unregister(tsdata->gesture_ws);
+			return dev_err_probe(&client->dev, error,
+					     "failed to follow the panel\n");
+		}
+	}
 
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
@@ -1341,6 +1638,7 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 
 	edt_ft5x06_ts_teardown_debugfs(tsdata);
+	wakeup_source_unregister(tsdata->gesture_ws);
 }
 
 static int edt_ft5x06_ts_suspend(struct device *dev)
@@ -1349,6 +1647,10 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
+
+	/* Waiting for gestures: stay powered, the interrupt wakes us. */
+	if (tsdata->gesture_mode)
+		return 0;
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1391,6 +1693,9 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	int ret = 0;
+
+	if (tsdata->gesture_mode)
+		return 0;
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1459,6 +1764,11 @@ static const struct edt_i2c_chip_data edt_ft3518_data = {
 	.max_support_points = 10,
 };
 
+static const struct edt_i2c_chip_data edt_ft3658u_data = {
+	.max_support_points = 10,
+	.panel_off_gestures = true,
+};
+
 static const struct edt_i2c_chip_data edt_ft5452_data = {
 	.max_support_points = 5,
 };
@@ -1505,6 +1815,7 @@ static const struct of_device_id edt_ft5x06_of_match[] = {
 	{ .compatible = "edt,edt-ft5506", .data = &edt_ft5506_data },
 	{ .compatible = "evervision,ev-ft5726", .data = &edt_ft5506_data },
 	{ .compatible = "focaltech,ft3518", .data = &edt_ft3518_data },
+	{ .compatible = "focaltech,ft3658u", .data = &edt_ft3658u_data },
 	{ .compatible = "focaltech,ft5426", .data = &edt_ft5506_data },
 	{ .compatible = "focaltech,ft5452", .data = &edt_ft5452_data },
 	/* Note focaltech vendor prefix for compatibility with ft6236.c */

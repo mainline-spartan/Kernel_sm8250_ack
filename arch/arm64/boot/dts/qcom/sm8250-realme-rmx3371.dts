@@ -870,6 +870,9 @@
 
 		touchscreen-size-x = <1080>;
 		touchscreen-size-y = <2400>;
+
+		/* Gestures while the panel is off (double tap, fingerprint area) */
+		panel = <&panel>;
 	};
 };
 
@@ -914,7 +917,7 @@
 	status = "okay";
 
 	/* Samsung AMS662ZS01, 1080x2400 DSC command mode, 4 lanes */
-	panel@0 {
+	panel: panel@0 {
 		compatible = "samsung,ams662zs01";
 		reg = <0>;
 
