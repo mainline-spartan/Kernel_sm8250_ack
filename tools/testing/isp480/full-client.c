@@ -27,7 +27,7 @@ static uint32_t full_regs[PIX480_FULL_MAX_REGS][2];
 struct full_check { unsigned int first_w, first_r, n; char name[64]; };
 static struct full_check full_checks[16];
 static unsigned int full_nchecks;
-static uint32_t dmi_cfg_base = 0x100, dmi_data_off = 0xc;
+static uint32_t dmi_cfg_base = 0, dmi_data_off = 0xc;
 
 static int full_put(struct pix480_full_req *req, uint32_t off, uint32_t val)
 {
@@ -53,8 +53,9 @@ static int full_dmi(struct pix480_full_req *req, uint32_t cfg, uint32_t sel, con
 		perror(path);
 		return 1;
 	}
-	full_put(req, cfg, dmi_cfg_base | sel);
-	full_put(req, cfg + 4, 0);
+	/* Titan 480: CFG+4 = LUT select, CFG[7:0] = auto-incrementing address. */
+	full_put(req, cfg + 4, sel);
+	full_put(req, cfg, dmi_cfg_base);
 	c->first_w = req->nregs;
 	while (fscanf(f, "%li", (long *)&v) == 1) {
 		if (full_put(req, cfg + dmi_data_off, v))
@@ -62,12 +63,13 @@ static int full_dmi(struct pix480_full_req *req, uint32_t cfg, uint32_t sel, con
 		n++;
 	}
 	fclose(f);
-	full_put(req, cfg, dmi_cfg_base | sel);
-	full_put(req, cfg + 4, 0);
+	full_put(req, cfg + 4, sel);
+	full_put(req, cfg, dmi_cfg_base);
 	c->first_r = req->nregs;
 	for (unsigned int i = 0; i < n; i++)
 		if (full_put(req, (cfg + dmi_data_off) | 1, 0))
 			return 1;
+	full_put(req, cfg + 4, 0);
 	full_put(req, cfg, 0);
 	c->n = n;
 	snprintf(c->name, sizeof(c->name), "%#x/%u", cfg, sel);
@@ -277,10 +279,16 @@ static int full_run_once(int video, const char *recipe, const char *out)
 	for (int i = 0; i < 16; i++)
 		if (i != 14)
 			printf("%s=%#x%s", label[i], req.result[i], i == 15 ? "\n" : " ");
-	for (unsigned int i = 0; i < req.nregs; i++)
-		if ((full_regs[i][0] & 1) && !(i && (full_regs[i - 1][0] & 1)) &&
-		    !(i + 1 < req.nregs && (full_regs[i + 1][0] & 1)))
+	for (unsigned int i = 0; i < req.nregs; i++) {
+		int in_check = 0;
+
+		for (unsigned int k = 0; k < full_nchecks; k++)
+			if (i >= full_checks[k].first_r &&
+			    i < full_checks[k].first_r + full_checks[k].n)
+				in_check = 1;
+		if ((full_regs[i][0] & 1) && !in_check)
 			printf("read %#x = %#x\n", full_regs[i][0] & ~1U, full_regs[i][1]);
+	}
 	for (unsigned int k = 0; k < full_nchecks; k++) {
 		struct full_check *c = &full_checks[k];
 		unsigned int bad = 0, first = ~0U;
