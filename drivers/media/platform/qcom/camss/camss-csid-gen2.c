@@ -15,6 +15,7 @@
 #include "camss-csid.h"
 #include "camss-csid-gen2.h"
 #include "camss.h"
+#include "camss-rawdump-480.h"
 
 /* The CSID 2 IP-block is different from the others,
  * and is of a bare-bones Lite version, with no PIX
@@ -432,3 +433,9 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.src_pad_code = csid_src_pad_code,
 	.subdev_init = csid_subdev_init,
 };
+
+/* Configure just the receiver. The diagnostic owns IPP instead of RDI0. */
+void raw480_rx(struct csid_device *csid)
+{
+	__csid_configure_rx(csid, &csid->phy, 0);
+}

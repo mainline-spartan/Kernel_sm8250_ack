@@ -1,12 +1,15 @@
 # RMX3371 native ISP investigation
 
-Branch `rmx3371-ack-7.3-isp480` starts at ACK device commit `f9fdb7a55`. Worktree `/root/rom/mainline/wt-isp480`. Target the current `rmx3371-ack-7.3` after validation. The existing GitHub main is the separate 7.2 lineage. No fingerprint dependency, GitHub push, merge, ROM edit or phone operation.
+
+[Phase 3 — integrated one-shot capture and device test record](PIX-CAPTURE.md)
+
+Branch `rmx3371-ack-7.3-isp480` starts at ACK device commit `f9fdb7a55`. Worktree `/root/rom/mainline/wt-isp480`. Target the current `rmx3371-ack-7.3` after validation. The existing GitHub main is the separate 7.2 lineage. No fingerprint dependency, GitHub push, merge, ROM edit or permanent flash.
 
 [Phase 2 RAW_DUMP implementation, test results and remaining gates](RAW_DUMP.md)
 
 ## Decision
 
-Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. Phase 2 adds a compiled RAW_DUMP backend with simulated MMIO tests. No production caller is connected. No hardware capture, zoom, autofocus change or image-quality improvement is claimed.
+Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. Phase 2 adds a compiled RAW_DUMP backend with simulated MMIO tests. The Phase 3 diagnostic is opt-in. The Android camera provider stays on RDI. No hardware capture, zoom, autofocus change or image-quality improvement is claimed.
 
 [Register inventory, output limits and violation decoder](registers.md) includes the full and Lite tables. Addresses are byte offsets relative to each named hardware block. A diagnostic ID is not a register address. A downstream maximum of -1 gives no usable bound. The index records named fields available in the referenced headers, not undocumented silicon. See [CAMSS architecture](https://docs.kernel.org/admin-guide/media/qcom_camss.html) for terminology and [original SM8250 series](https://www.spinics.net/lists/linux-media/msg194006.html) for background. Device-specific conclusions below use the local sources.
 

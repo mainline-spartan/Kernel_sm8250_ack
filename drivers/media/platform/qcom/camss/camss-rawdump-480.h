@@ -5,6 +5,8 @@
 #include <linux/types.h>
 
 struct vfe_device;
+struct csid_device;
+struct camss_video;
 
 enum raw480_state {
 	RAW480_IDLE,
@@ -18,6 +20,8 @@ struct raw480_ops {
 	int (*prepare_tap)(struct vfe_device *vfe);
 	int (*latch)(struct vfe_device *vfe);
 };
+
+extern const struct raw480_ops raw480_camif_ops;
 
 struct raw480 {
 	enum raw480_state state;
@@ -33,5 +37,8 @@ int raw480_start(struct raw480 *raw, struct vfe_device *vfe, u64 addr,
 		 u32 capacity, u32 stride, const struct raw480_ops *ops);
 bool raw480_done(struct raw480 *raw, u32 bus_status, bool error);
 int raw480_halt(struct raw480 *raw);
+
+void raw480_rx(struct csid_device *csid);
+long raw480_capture(struct camss_video *video, u64 destination);
 
 #endif

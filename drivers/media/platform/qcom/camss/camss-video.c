@@ -17,6 +17,7 @@
 
 #include "camss-video.h"
 #include "camss.h"
+#include "camss-rawdump-480.h"
 
 #define CAMSS_FRAME_MIN_WIDTH		1
 #define CAMSS_FRAME_MAX_WIDTH		8191
@@ -607,7 +608,18 @@ static int video_s_input(struct file *file, void *fh, unsigned int input)
 	return input == 0 ? 0 : -EINVAL;
 }
 
+static long camss_private_ioctl(struct file *file, void *priv, bool valid_prio,
+				unsigned int cmd, void *arg)
+{
+	if (cmd != _IOW('V', BASE_VIDIOC_PRIVATE + 17, __u64))
+		return -ENOTTY;
+	if (!valid_prio)
+		return -EBUSY;
+	return raw480_capture(video_drvdata(file), *(__u64 *)arg);
+}
+
 static const struct v4l2_ioctl_ops msm_vid_ioctl_ops = {
+	.vidioc_default			= camss_private_ioctl,
 	.vidioc_querycap		= video_querycap,
 	.vidioc_enum_fmt_vid_cap	= video_enum_fmt,
 	.vidioc_enum_framesizes		= video_enum_framesizes,

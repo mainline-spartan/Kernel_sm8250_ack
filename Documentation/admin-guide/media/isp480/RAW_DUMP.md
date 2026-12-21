@@ -1,5 +1,7 @@
 # Phase 2 · OV64B PIX RAW_DUMP
 
+
+Historical Phase 2 record. See [Phase 3](PIX-CAPTURE.md) for the integrated diagnostic and current results.
 The ISP branch now compiles an internal IPP and WM10 backend. Its register sequence has run only against simulated MMIO. No live caller, media link, V4L2 capture node, IRQ subscription or hardware frame exists yet. RDI remains the active route. Nothing was built in the fingerprint output or deployed to the phone.
 
 ## Corrected sensor contract

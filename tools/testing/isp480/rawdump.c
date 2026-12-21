@@ -48,7 +48,13 @@ static void writel(u32 val, void *ptr)
 	uintptr_t v = (uintptr_t)ptr - (uintptr_t)bus;
 
 	assert(!(c & 3));
-	assert((c >= 0x200 && c <= 0x2d0) || (v >= 0xb600 && v <= 0xb664));
+	assert((c >= 0x200 && c <= 0x2d0) || (v >= 0xb600 && v <= 0xb664) ||
+	       v == 0x2c || v == 0x30 || v == 0x34 || v == 0xaa08 ||
+	       (v >= 0x2660 && v <= 0x2680) || (v >= 0x4260 && v <= 0x4274));
+	if (v == 0x34) {
+		assert(val == 0x41 && V(0xb600) == 1 && !I(0x208));
+		latched = true;
+	}
 	if (c == 0x208 && val)
 		assert(latched && V(0xb600) && V(0xb604));
 	if (v == 0xb600 && val)
@@ -77,7 +83,7 @@ int main(void)
 	struct raw480 raw = {0};
 	struct raw480_ops ops = { tap, latch };
 	struct csid_device cs = {
-		.base = ipp, .phy.csiphy_id = 2,
+		.base = ipp, .phy.csiphy_id = 2, .phy.en_vc = 1,
 		.fmt = {{ MEDIA_BUS_FMT_SBGGR10_1X10, 4624, 3468 }},
 	};
 	struct vfe_device v = { .base = bus };
@@ -101,7 +107,7 @@ int main(void)
 	REJECT(v.id, 1, 0, EOPNOTSUPP);
 	REJECT(res.version, 845, CAMSS_8250, EOPNOTSUPP);
 	REJECT(cs.phy.csiphy_id, 3, 2, EOPNOTSUPP);
-	REJECT(cs.phy.en_vc, 1, 0, EOPNOTSUPP);
+	REJECT(cs.phy.en_vc, 3, 1, EOPNOTSUPP);
 	REJECT(cs.testgen.enabled, true, false, EOPNOTSUPP);
 	REJECT(cs.fmt[0].code, MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SBGGR10_1X10, EINVAL);
 	REJECT(cs.fmt[0].width, 1600, 4624, EINVAL);
@@ -136,5 +142,14 @@ int main(void)
 	assert(!START(0xffa00000, 0x600000, 4096));
 	assert(!raw480_done(&raw, BIT(9), true) && raw.state == RAW480_FAULT);
 	assert(!raw480_halt(&raw));
+	latched = false;
+	assert(!raw480_start(&raw, &v, 0x100000, 0x600000, 4096, &raw480_camif_ops));
+	assert(latched && V(0x30) == 0x10 && V(0x2660) == 0x101);
+	assert(V(0x2680) == 0x14017f && V(0x4260) == 0xc01);
+	assert(V(0x4268) == 2047 && V(0x426c) == 1535);
+	assert(V(0x4270) == 0x3ff0000 && V(0x4274) == 6);
+	assert(raw480_done(&raw, BIT(9), false));
+	assert(!raw480_halt(&raw));
+	puts("PASS CAMIFRaw tap, crop, clamp, PP latch before resume");
 	puts("PASS RAW_DUMP guards, IPP, WM10, DMA bounds, IRQ, errors and stop");
 }

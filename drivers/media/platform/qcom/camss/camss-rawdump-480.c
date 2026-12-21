@@ -61,7 +61,7 @@ static void raw480_wm(void __iomem *wm, u32 addr, u32 stride)
 }
 
 /*
- * No production caller until the PP mux, raw tap and update mask are
+ * Diagnostic use only until the PP mux, raw tap and update mask are
  * verified. Do not substitute a fourth RDI or expose a userspace switch.
  */
 int raw480_start(struct raw480 *raw, struct vfe_device *vfe, u64 addr,
@@ -82,7 +82,7 @@ int raw480_start(struct raw480 *raw, struct vfe_device *vfe, u64 addr,
 
 	csid = &vfe->camss->csid[0];
 	if (csid_is_lite(csid) || csid->phy.csiphy_id != 2 ||
-	    csid->phy.en_vc || csid->testgen.enabled || csid->tpg_linked)
+	    csid->phy.en_vc != BIT(0) || csid->testgen.enabled || csid->tpg_linked)
 		return -EOPNOTSUPP;
 	if (csid->fmt[MSM_CSID_PAD_SINK].code != MEDIA_BUS_FMT_SBGGR10_1X10 ||
 	    csid->fmt[MSM_CSID_PAD_SINK].width != 4624 ||
@@ -158,3 +158,43 @@ int raw480_halt(struct raw480 *raw)
 	raw->state = RAW480_IDLE;
 	return 0;
 }
+
+/*
+ * CAMIFRaw is output 3 in the SM8250 CamX port table. CORE_CFG_1
+ * selects the raw tap in bits 1:0 (CAMIF=0, LSC=1, GTM=2).
+ * Single IFE only, after reset. IPP already supplied the crop.
+ */
+static int raw480_camif(struct vfe_device *vfe)
+{
+	void __iomem *base = vfe->base;
+
+	writel(0x78000000, base + 0x2c); /* unused DS paths bypassed */
+	writel(0x10, base + 0x30); /* CAMIF tap, no DSP */
+	writel(0x101, base + 0x2660); /* CAMIF + IFE output, RGGB */
+	writel(0, base + 0x2670);
+	writel(0, base + 0x2674);
+	writel(0, base + 0x2678);
+	writel(~0U, base + 0x267c);
+	writel((20U << 16) | ((RAW_HEIGHT - 1) / 4), base + 0x2680);
+
+	/* Pixel raw crop/round/clamp block. No second crop or reduction. */
+	writel(0xc01, base + 0x4260);
+	writel(RAW_WIDTH - 1, base + 0x4268);
+	writel(RAW_HEIGHT - 1, base + 0x426c);
+	writel(1023U << 16, base + 0x4270);
+	writel(6, base + 0x4274);
+	writel(0x3ffffff, base + 0xaa08);
+	return 0;
+}
+
+static int raw480_latch(struct vfe_device *vfe)
+{
+	/* Downstream VFE480 PP CAMIF reg_update_cmd_data. */
+	writel(0x41, vfe->base + 0x34);
+	return 0;
+}
+
+const struct raw480_ops raw480_camif_ops = {
+	.prepare_tap = raw480_camif,
+	.latch = raw480_latch,
+};
