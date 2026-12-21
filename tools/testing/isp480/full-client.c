@@ -77,7 +77,7 @@ static int full_dmi(struct pix480_full_req *req, uint32_t cfg, uint32_t sel, con
 	return 0;
 }
 
-static uint8_t full_buf[33 << 20];
+static uint8_t full_buf[40 << 20];	/* image (<= 33 MiB) + 9 x 512 KiB stats */
 static int full_run_once(int video, const char *recipe, const char *out);
 
 static int full_recipe(const char *path, struct pix480_full_req *req)
@@ -121,7 +121,9 @@ static int full_recipe(const char *path, struct pix480_full_req *req)
 			req->height = b;
 			req->stride = c;
 		} else if (sscanf(line, " chroma %lu", &a) == 1) {
-			req->flags = a ? 1 : 0;
+			req->flags = (req->flags & ~1u) | (a ? 1 : 0);
+		} else if (sscanf(line, " stats %lu", &a) == 1) {
+			req->flags = (req->flags & ~2u) | (a ? 2 : 0);	/* WM 12..20 slots */
 		} else if (sscanf(line, " rup %li", (long *)&a) == 1) {
 			req->rup = a;
 		} else if (strspn(line, " \t\r\n") != strlen(line)) {
@@ -316,6 +318,36 @@ static int full_run_once(int video, const char *recipe, const char *out)
 			return 1;
 		}
 		fclose(f);
+	}
+	if (req.flags & 2) {	/* statistics slots of WM 12..20 follow the image */
+		static const char *const sn[9] = { "hdr_be", "hdr_bhist", "tl_bg", "awb_bg",
+						   "bhist", "rs", "cs", "ihist", "bf" };
+		const uint8_t *st = full_buf + (size_t)req.stride * req.height *
+				    ((req.flags & 1) ? 3 : 2) / 2;
+
+		for (unsigned int s = 0; s < 9; s++) {
+			const uint8_t *p = st + (size_t)s * (512 << 10);
+			long first = -1, last = -1;
+
+			for (long i = 0; i < (512 << 10); i++)
+				if (p[i] != 0xa5) {
+					if (first < 0)
+						first = i;
+					last = i;
+				}
+			if (first >= 0)
+				printf("stats wm%u %-9s written %ld..%ld (%ld bytes)\n", 12 + s,
+				       sn[s], first, last, last - first + 1);
+		}
+		if (getenv("STATSOUT")) {
+			FILE *f = fopen(getenv("STATSOUT"), "wb");
+
+			if (!f || fwrite(st, 1, 9 << 19, f) != 9 << 19) {
+				perror("STATSOUT");
+				return 1;
+			}
+			fclose(f);
+		}
 	}
 	for (unsigned int y = 0; y < req.height; y += 4)
 		for (unsigned int x = 0; x < req.width; x += 4, n++) {

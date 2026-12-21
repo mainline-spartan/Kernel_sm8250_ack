@@ -34,14 +34,51 @@
 #define WM0_BASE	0xac00
 #define WM1_BASE	0xad00
 #define FULL_DONE	BIT(6)	/* composite group 0: WM0/WM1 */
+/* Statistics write masters 12..20 (HDR BE .. BF), one kernel-owned slot each. */
+#define STATS_WM_FIRST	12U
+#define STATS_WM_NUM	9U
+#define STATS_WM_BASE(n)	(0xac00 + 0x100 * (n))
+#define STATS_SLOT	SZ_512K
+#define STATS_BYTES	(STATS_WM_NUM * STATS_SLOT)
 
-static bool pix480_reg_allowed(u32 off)
+static bool pix480_reg_allowed(u32 off, bool stats)
 {
+	u32 wm;
+
 	off &= ~PIX480_FULL_READ;
 	if (off & 3)
 		return false;
-	/* CORE_CFG_0/1 and the CAMIF + pixel pipeline module window. */
-	return off == 0x2c || off == 0x30 || (off >= 0x2600 && off <= 0x7ffc);
+	/* CORE_CFG_0/1, CAMIF + pixel pipeline and the statistics modules. */
+	if (off == 0x2c || off == 0x30 || (off >= 0x2600 && off <= 0x8ffc))
+		return true;
+	/* Statistics WMs: everything but the addresses the kernel owns. */
+	if (!stats || off < STATS_WM_BASE(STATS_WM_FIRST) ||
+	    off >= STATS_WM_BASE(STATS_WM_FIRST + STATS_WM_NUM))
+		return false;
+	wm = off & 0xff;
+	return wm != 0x04 && wm != 0x08 && (wm < 0x20 || wm > 0x28);
+}
+
+static void pix480_stats_wm(void __iomem *base, dma_addr_t addr)
+{
+	unsigned int n;
+
+	for (n = 0; n < STATS_WM_NUM; n++) {
+		void __iomem *wm = base + STATS_WM_BASE(STATS_WM_FIRST + n);
+
+		writel(0, wm);				/* userspace enables it */
+		writel(0xf, wm + 0x64);
+		writel(0, wm + 0x0c);
+		writel(1, wm + 0x14);
+		writel(0, wm + 0x18);
+		writel(0, wm + 0x28);			/* no frame header */
+		writel(0, wm + 0x30);
+		writel(1, wm + 0x34);
+		writel(0, wm + 0x38);
+		writel(1, wm + 0x3c);
+		writel(0, wm + 0x08);			/* one frame: no increment */
+		writel(addr + n * STATS_SLOT, wm + 0x04);
+	}
 }
 
 static void pix480_wm(void __iomem *wm, u32 addr, u32 width, u32 height,
@@ -87,6 +124,8 @@ static int pix480_halt(struct vfe_device *vfe, bool *running)
 	ret = readl_poll_timeout(csid + IPP_STATUS, val, val & BIT(0), 1000, 100000);
 	writel(0, vfe->base + WM0_BASE);
 	writel(0, vfe->base + WM1_BASE);
+	for (val = 0; val < STATS_WM_NUM; val++)
+		writel(0, vfe->base + STATS_WM_BASE(STATS_WM_FIRST + val));
 	writel(readl(csid + IPP_CFG0) & ~IPP_ENABLE, csid + IPP_CFG0);
 	*running = false;
 	return ret;
@@ -115,7 +154,8 @@ static void pix480_snapshot(struct vfe_device *vfe, struct pix480_full_req *req)
 /* Called with the pipeline pinned and vfe->stream_lock held. */
 static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 		      struct pix480_full_req *req, u32 (*regs)[2],
-		      u32 in_w, u32 in_h, dma_addr_t addr, bool *quarantine)
+		      u32 in_w, u32 in_h, dma_addr_t addr, dma_addr_t stats,
+		      bool *quarantine)
 {
 	struct csid_device *csid = &vfe->camss->csid[0];
 	struct v4l2_subdev *phy = &vfe->camss->csiphy[2].subdev;
@@ -147,7 +187,8 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	disable_irq(vfe->irq);
 	writel(~0U, base + BUS_IRQ_CLEAR0);
 	writel(1, base + BUS_IRQ_GCLEAR);
-	writel(FULL_DONE, base + BUS_IRQ_MASK0);
+	/* The IRQ line is off: unmask all so the status shows every group. */
+	writel(stats ? ~0U : FULL_DONE, base + BUS_IRQ_MASK0);
 	raw480_rx(csid);
 
 	ret = -EBUSY;
@@ -157,6 +198,8 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 		goto restore;
 
 	pix480_camif(base, in_h);
+	if (stats)
+		pix480_stats_wm(base, stats);
 	/* In order; an offset with bit 0 set reads the register back instead. */
 	for (i = 0; i < req->nregs; i++) {
 		if (regs[i][0] & PIX480_FULL_READ)
@@ -181,6 +224,8 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	if (!ret) {
 		ret = readl_poll_timeout(base + BUS_IRQ_STATUS0, status,
 					 status & FULL_DONE, 200, 750000);
+		if (stats)	/* statistics complete around the end of frame */
+			usleep_range(20000, 25000);
 		pix480_snapshot(vfe, req);
 		/* A boundary halt needs SOF/EOF from a still-running source. */
 		stop = pix480_halt(vfe, &running);
@@ -228,8 +273,8 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	bool quarantine = false;
 	u32 (*regs)[2] = NULL;
 	size_t regs_len;
-	u32 y_bytes, total, in_w, in_h;
-	size_t alloc;
+	u32 y_bytes, total, in_w, in_h, stats_len;
+	size_t alloc, img;
 	dma_addr_t dma;
 	unsigned int i;
 	u8 *buf;
@@ -258,7 +303,9 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	total = y_bytes + ((req->flags & PIX480_FULL_C) ? y_bytes / 2 : 0);
 	if (total > PIX_MAX_BYTES)
 		return -ERANGE;
-	alloc = PAGE_ALIGN(total) + 2 * PIX_GUARD;
+	stats_len = (req->flags & PIX480_FULL_STATS) ? STATS_BYTES : 0;
+	img = PAGE_ALIGN(total);
+	alloc = img + stats_len + 2 * PIX_GUARD;
 	regs_len = array_size(req->nregs, sizeof(*regs));
 	if (req->nregs) {
 		regs = vmemdup_user(u64_to_user_ptr(req->regs), regs_len);
@@ -266,7 +313,7 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 			return PTR_ERR(regs);
 	}
 	for (i = 0; i < req->nregs; i++) {
-		if (!pix480_reg_allowed(regs[i][0])) {
+		if (!pix480_reg_allowed(regs[i][0], stats_len)) {
 			kvfree(regs);
 			return -EACCES;
 		}
@@ -304,7 +351,8 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	}
 	memset(buf, 0xa5, alloc);
 	mutex_lock(&vfe->stream_lock);
-	ret = pix480_run(vfe, sensor, req, regs, in_w, in_h, dma + PIX_GUARD, &quarantine);
+	ret = pix480_run(vfe, sensor, req, regs, in_w, in_h, dma + PIX_GUARD,
+			 stats_len ? dma + PIX_GUARD + img : 0, &quarantine);
 	mutex_unlock(&vfe->stream_lock);
 	if (quarantine) {
 		raw480_test_disable();
@@ -318,6 +366,11 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	/* Copy the frame out even on timeout: partial output aids bring-up. */
 	if ((!ret || ret == -ETIMEDOUT) &&
 	    copy_to_user(u64_to_user_ptr(req->dst), buf + PIX_GUARD, total))
+		ret = -EFAULT;
+	/* Statistics follow the image in the user buffer, at dst + total. */
+	if ((!ret || ret == -ETIMEDOUT) && stats_len &&
+	    copy_to_user(u64_to_user_ptr(req->dst) + total, buf + PIX_GUARD + img,
+			 stats_len))
 		ret = -EFAULT;
 	/*
 	 * The V4L2 core copies the request (and its status snapshot) back only
