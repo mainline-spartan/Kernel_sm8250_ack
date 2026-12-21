@@ -15,6 +15,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -54,17 +55,80 @@ static bool mdt_header_valid(const struct firmware *fw)
 }
 
 /*
- * Does this segment contribute bytes to the image file?
+ * QSEE applications built for AArch64 carry ELF64 headers. The remoteproc
+ * paths below stay ELF32-only; the image assembly used by the QSEECOM
+ * application loader takes both classes, as the vendor qseecom driver does.
+ */
+static bool mdt_is_elf64(const struct firmware *fw)
+{
+	return fw->size > EI_CLASS && fw->data[EI_CLASS] == ELFCLASS64;
+}
+
+static bool mdt_header64_valid(const struct firmware *fw)
+{
+	const struct elf64_hdr *ehdr;
+	size_t phend;
+
+	if (fw->size < sizeof(*ehdr))
+		return false;
+
+	ehdr = (struct elf64_hdr *)fw->data;
+
+	if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG))
+		return false;
+
+	if (ehdr->e_phentsize != sizeof(struct elf64_phdr))
+		return false;
+
+	if (ehdr->e_phoff > fw->size)
+		return false;
+
+	phend = size_add(size_mul(sizeof(struct elf64_phdr), ehdr->e_phnum), ehdr->e_phoff);
+	return phend <= fw->size;
+}
+
+/* Number of program headers of a valid ELF32 or ELF64 mdt, or -EINVAL */
+static int mdt_image_phnum(const struct firmware *fw)
+{
+	if (mdt_is_elf64(fw)) {
+		if (!mdt_header64_valid(fw))
+			return -EINVAL;
+		return ((const struct elf64_hdr *)fw->data)->e_phnum;
+	}
+
+	if (!mdt_header_valid(fw))
+		return -EINVAL;
+	return ((const struct elf32_hdr *)fw->data)->e_phnum;
+}
+
+/*
+ * File offset and size of segment @i of an mdt that mdt_image_phnum() accepted.
  *
- * A different question from mdt_phdr_loadable(), which asks whether a segment
- * is placed into the target memory region. A hash segment is not placed there
+ * A segment with a size contributes bytes to the image file. That is a
+ * different question from mdt_phdr_loadable(), which asks whether a segment
+ * is placed into the target memory region: a hash segment is not placed there
  * -- it is metadata, handled by qcom_mdt_read_metadata() -- but it is very much
  * part of the file, as is anything else carrying payload. Consumers that
- * reassemble the image rather than load it want this one.
+ * reassemble the image rather than load it go by the size.
  */
-static bool mdt_phdr_has_payload(const struct elf32_phdr *phdr)
+static void mdt_image_seg(const struct firmware *fw, unsigned int i,
+			  u64 *offset, u64 *filesz)
 {
-	return phdr->p_filesz;
+	if (mdt_is_elf64(fw)) {
+		const struct elf64_hdr *ehdr = (const struct elf64_hdr *)fw->data;
+		const struct elf64_phdr *phdrs =
+			(const struct elf64_phdr *)(fw->data + ehdr->e_phoff);
+
+		*offset = phdrs[i].p_offset;
+		*filesz = phdrs[i].p_filesz;
+	} else {
+		const struct elf32_hdr *ehdr = (const struct elf32_hdr *)fw->data;
+		const struct elf32_phdr *phdrs =
+			(const struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+
+		*offset = phdrs[i].p_offset;
+		*filesz = phdrs[i].p_filesz;
+	}
 }
 
 static bool mdt_phdr_loadable(const struct elf32_phdr *phdr)
@@ -81,11 +145,10 @@ static bool mdt_phdr_loadable(const struct elf32_phdr *phdr)
 	return true;
 }
 
-static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
-				      unsigned int segment, const char *fw_name,
-				      struct device *dev)
+static ssize_t mdt_load_split_file(void *ptr, size_t filesz,
+				   unsigned int segment, const char *fw_name,
+				   struct device *dev)
 {
-	const struct elf32_phdr *phdr = &phdrs[segment];
 	const struct firmware *seg_fw;
 	ssize_t ret;
 
@@ -97,14 +160,13 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 		return -ENOMEM;
 
 	sprintf(seg_name + strlen(fw_name) - 3, "b%02d", segment);
-	ret = request_firmware_into_buf(&seg_fw, seg_name, dev,
-					ptr, phdr->p_filesz);
+	ret = request_firmware_into_buf(&seg_fw, seg_name, dev, ptr, filesz);
 	if (ret) {
 		dev_err(dev, "error %zd loading %s\n", ret, seg_name);
 		return ret;
 	}
 
-	if (seg_fw->size != phdr->p_filesz) {
+	if (seg_fw->size != filesz) {
 		dev_err(dev,
 			"failed to load segment %d from truncated file %s\n",
 			segment, seg_name);
@@ -114,6 +176,14 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 	release_firmware(seg_fw);
 
 	return ret;
+}
+
+static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
+				      unsigned int segment, const char *fw_name,
+				      struct device *dev)
+{
+	return mdt_load_split_file(ptr, phdrs[segment].p_filesz, segment,
+				   fw_name, dev);
 }
 
 /**
@@ -156,25 +226,24 @@ EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
 
 static bool qcom_mdt_bins_are_split(const struct firmware *fw)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_hdr *ehdr;
-	uint64_t seg_start, seg_end;
-	int i;
+	u64 seg_start, seg_end, filesz;
+	int i, phnum;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+	phnum = mdt_image_phnum(fw);
+	if (phnum < 0)
+		return false;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
+	for (i = 0; i < phnum; i++) {
 		/*
 		 * The size of the MDT file is not padded to include any
 		 * zero-sized segments at the end. Ignore these, as they should
 		 * not affect the decision about image being split or not.
 		 */
-		if (!phdrs[i].p_filesz)
+		mdt_image_seg(fw, i, &seg_start, &filesz);
+		if (!filesz)
 			continue;
 
-		seg_start = phdrs[i].p_offset;
-		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
+		seg_end = seg_start + filesz;
 		if (seg_start > fw->size || seg_end > fw->size)
 			return true;
 	}
@@ -195,35 +264,33 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
  * to the highest p_paddr: that is the memory region a remoteproc needs, and it
  * bears no relation to how much file there is.
  *
+ * The mdt may be ELF32 or ELF64.
+ *
  * Return: size in bytes, or negative errno on failure.
  */
 ssize_t qcom_mdt_get_image_size(const struct firmware *fw)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_hdr *ehdr;
+	u64 offset, filesz;
 	size_t size;
-	int i;
+	int i, phnum;
 
-	if (!mdt_header_valid(fw))
-		return -EINVAL;
+	phnum = mdt_image_phnum(fw);
+	if (phnum < 0)
+		return phnum;
 
 	/* A single-file image already is the blob. */
 	if (!qcom_mdt_bins_are_split(fw))
 		return fw->size;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
-
 	size = fw->size;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		if (!mdt_phdr_has_payload(&phdrs[i]))
+	for (i = 0; i < phnum; i++) {
+		mdt_image_seg(fw, i, &offset, &filesz);
+		if (!filesz)
 			continue;
 
-		if (size + phdrs[i].p_filesz < size)
+		if (check_add_overflow(size, filesz, &size))
 			return -EINVAL;
-
-		size += phdrs[i].p_filesz;
 	}
 
 	return size;
@@ -245,23 +312,24 @@ EXPORT_SYMBOL_GPL(qcom_mdt_get_image_size);
  * at all: a segment may declare p_offset 0, overlapping the headers, and two
  * segments may declare the same p_offset.
  *
- * Selected by mdt_phdr_has_payload() rather than mdt_phdr_loadable(): this is
+ * Selected by segment size rather than mdt_phdr_loadable(): this is
  * not a loading operation, so the question is which segments are part of the
  * file, not which are placed in memory. The hash in particular is skipped by
  * the latter but belongs here -- the secure world is handed the image whole and
  * authenticates it whole, so dropping a segment shifts everything after it and
  * the image is rejected.
  *
+ * The mdt may be ELF32 or ELF64.
+ *
  * Return: number of bytes assembled, or negative errno on failure.
  */
 ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
 			    const char *fw_name, void *mem, size_t mem_size)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_hdr *ehdr;
+	u64 offset, filesz;
 	size_t off;
 	ssize_t ret;
-	int i;
+	int i, phnum;
 
 	ret = qcom_mdt_get_image_size(fw);
 	if (ret < 0)
@@ -275,19 +343,19 @@ ssize_t qcom_mdt_read_image(struct device *dev, const struct firmware *fw,
 	if (!qcom_mdt_bins_are_split(fw))
 		return fw->size;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+	phnum = mdt_image_phnum(fw);
 	off = fw->size;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		if (!mdt_phdr_has_payload(&phdrs[i]))
+	for (i = 0; i < phnum; i++) {
+		mdt_image_seg(fw, i, &offset, &filesz);
+		if (!filesz)
 			continue;
 
-		ret = mdt_load_split_segment(mem + off, phdrs, i, fw_name, dev);
+		ret = mdt_load_split_file(mem + off, filesz, i, fw_name, dev);
 		if (ret)
 			return ret;
 
-		off += phdrs[i].p_filesz;
+		off += filesz;
 	}
 
 	return off;
