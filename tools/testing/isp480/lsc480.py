@@ -107,7 +107,9 @@ def flat(raw, g, strength):
     px = struct.unpack(f"<{W * H}H", d)
     # BGGR: (0,0) B, (0,1) Gb, (1,0) Gr, (1,1) R; channel images are w x h.
     pos = {0: (1, 1), 1: (1, 0), 2: (0, 1), 3: (0, 0)}
-    blk = 64.0
+    # LSC runs before black removal (WB13 offsets), so it scales black too:
+    # flatten the raw totals, black included, and the signal comes out flat.
+    blk = 0.0
     gains = []
     for c in range(4):
         oy, ox = pos[c]
@@ -126,9 +128,10 @@ def flat(raw, g, strength):
                 row.append(max(acc / n, 1.0))
             grid.append(row)
         gains.append(grid)
+    # Normalise every channel to its own centre: colour balance stays with WB13.
     out = []
     for c in range(4):
-        m = max(max(r) for r in gains[c])
+        m = gains[c][g["nv"] // 2][g["nh"] // 2]
         out.append([[1 + strength * (m / v - 1) for v in r] for r in gains[c]])
     return out
 
