@@ -49,8 +49,9 @@ bool raw480_pads_linked(struct media_pad *sink, struct media_pad *source);
 bool raw480_test_enabled(void);
 void raw480_test_disable(void);
 
-#define PIX480_FULL_MAX_REGS	160
+#define PIX480_FULL_MAX_REGS	8192
 #define PIX480_FULL_C		BIT(0)	/* also write the C plane (WM1) */
+#define PIX480_FULL_READ	BIT(0)	/* in a register offset: read back */
 
 /* Lab request, _IOWR('V', BASE_VIDIOC_PRIVATE + 18, struct pix480_full_req). */
 struct pix480_full_req {
@@ -63,8 +64,8 @@ struct pix480_full_req {
 	__u32 rup;		/* register update command, 0 = 0x41 */
 	__u32 reserved;
 	__u64 dst;		/* user buffer: Y plane, then C plane */
+	__u64 regs;		/* user array of {offset, value}, read-backs filled in */
 	__u32 result[16];	/* status snapshot, [15] = no completion */
-	__u32 regs[PIX480_FULL_MAX_REGS][2];	/* offset, value */
 };
 
 long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req);

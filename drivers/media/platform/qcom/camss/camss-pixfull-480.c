@@ -38,6 +38,7 @@
 
 static bool pix480_reg_allowed(u32 off)
 {
+	off &= ~PIX480_FULL_READ;
 	if (off & 3)
 		return false;
 	/* CORE_CFG_0/1 and the CAMIF + pixel pipeline module window. */
@@ -114,8 +115,8 @@ static void pix480_snapshot(struct vfe_device *vfe, struct pix480_full_req *req)
 
 /* Called with the pipeline pinned and vfe->stream_lock held. */
 static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
-		      struct pix480_full_req *req, dma_addr_t addr,
-		      bool *quarantine)
+		      struct pix480_full_req *req, u32 (*regs)[2],
+		      dma_addr_t addr, bool *quarantine)
 {
 	struct csid_device *csid = &vfe->camss->csid[0];
 	struct v4l2_subdev *phy = &vfe->camss->csiphy[2].subdev;
@@ -155,8 +156,13 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 		goto restore;
 
 	pix480_camif(base);
-	for (i = 0; i < req->nregs; i++)
-		writel(req->regs[i][1], base + req->regs[i][0]);
+	/* In order; an offset with bit 0 set reads the register back instead. */
+	for (i = 0; i < req->nregs; i++) {
+		if (regs[i][0] & PIX480_FULL_READ)
+			regs[i][1] = readl(base + (regs[i][0] & ~PIX480_FULL_READ));
+		else
+			writel(regs[i][1], base + regs[i][0]);
+	}
 	raw480_ipp_setup(csid->base, &crop);
 	pix480_wm(base + WM0_BASE, addr, req->width, req->height, req->stride,
 		  req->packer);
@@ -219,6 +225,8 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	struct vfe_device *vfe;
 	struct csid_device *csid;
 	bool quarantine = false;
+	u32 (*regs)[2] = NULL;
+	size_t regs_len;
 	u32 y_bytes, total;
 	dma_addr_t dma;
 	unsigned int i;
@@ -238,13 +246,22 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	    req->height > PIX_HEIGHT || (req->height & 1) ||
 	    req->stride < req->width || req->stride > 8192 || (req->stride & 15))
 		return -EINVAL;
-	for (i = 0; i < req->nregs; i++)
-		if (!pix480_reg_allowed(req->regs[i][0]))
-			return -EACCES;
 	y_bytes = req->stride * req->height;
 	total = y_bytes + ((req->flags & PIX480_FULL_C) ? y_bytes / 2 : 0);
 	if (total > PIX_BYTES)
 		return -ERANGE;
+	regs_len = array_size(req->nregs, sizeof(*regs));
+	if (req->nregs) {
+		regs = vmemdup_user(u64_to_user_ptr(req->regs), regs_len);
+		if (IS_ERR(regs))
+			return PTR_ERR(regs);
+	}
+	for (i = 0; i < req->nregs; i++) {
+		if (!pix480_reg_allowed(regs[i][0])) {
+			kvfree(regs);
+			return -EACCES;
+		}
+	}
 	memset(req->result, 0, sizeof(req->result));
 
 	mutex_lock(&video->q_lock);
@@ -278,7 +295,7 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	}
 	memset(buf, 0xa5, PIX_ALLOC);
 	mutex_lock(&vfe->stream_lock);
-	ret = pix480_run(vfe, sensor, req, dma + PIX_GUARD, &quarantine);
+	ret = pix480_run(vfe, sensor, req, regs, dma + PIX_GUARD, &quarantine);
 	mutex_unlock(&vfe->stream_lock);
 	if (quarantine) {
 		raw480_test_disable();
@@ -301,6 +318,10 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 		req->result[15] = 1;
 		ret = 0;
 	}
+	/* Return the read-back values in place. */
+	if (!ret && req->nregs &&
+	    copy_to_user(u64_to_user_ptr(req->regs), regs, regs_len))
+		ret = -EFAULT;
 free:
 	dma_free_coherent(camss->dev, PIX_ALLOC, buf, dma);
 power:
@@ -309,5 +330,6 @@ unpin:
 	video_device_pipeline_stop(&video->vdev);
 unlock:
 	mutex_unlock(&video->q_lock);
+	kvfree(regs);
 	return ret;
 }

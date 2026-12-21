@@ -14,13 +14,66 @@
 #include <stdlib.h>
 #include <zlib.h>
 
-#define PIX480_FULL_MAX_REGS 160
+#define PIX480_FULL_MAX_REGS 8192
 struct pix480_full_req {
 	uint32_t nregs, flags, packer, width, height, stride, rup, reserved;
 	uint64_t dst;
+	uint64_t regs;
 	uint32_t result[16];
-	uint32_t regs[PIX480_FULL_MAX_REGS][2];
 };
+static uint32_t full_regs[PIX480_FULL_MAX_REGS][2];
+
+/* DMI table uploads to verify after the run: read-back slot ranges. */
+struct full_check { unsigned int first_w, first_r, n; char name[64]; };
+static struct full_check full_checks[16];
+static unsigned int full_nchecks;
+static uint32_t dmi_cfg_base = 0x100, dmi_data_off = 0xc;
+
+static int full_put(struct pix480_full_req *req, uint32_t off, uint32_t val)
+{
+	if (req->nregs >= PIX480_FULL_MAX_REGS)
+		return 1;
+	full_regs[req->nregs][0] = off;
+	full_regs[req->nregs++][1] = val;
+	return 0;
+}
+
+/*
+ * dmi CFG SEL FILE: CFG = 0x100|SEL (auto increment), ADDR (CFG+4) = 0, words
+ * of FILE to the data register, then the same reads back for verification.
+ */
+static int full_dmi(struct pix480_full_req *req, uint32_t cfg, uint32_t sel, const char *path)
+{
+	FILE *f = fopen(path, "r");
+	struct full_check *c = &full_checks[full_nchecks];
+	unsigned long v;
+	unsigned int n = 0;
+
+	if (!f || full_nchecks >= 16) {
+		perror(path);
+		return 1;
+	}
+	full_put(req, cfg, dmi_cfg_base | sel);
+	full_put(req, cfg + 4, 0);
+	c->first_w = req->nregs;
+	while (fscanf(f, "%li", (long *)&v) == 1) {
+		if (full_put(req, cfg + dmi_data_off, v))
+			break;
+		n++;
+	}
+	fclose(f);
+	full_put(req, cfg, dmi_cfg_base | sel);
+	full_put(req, cfg + 4, 0);
+	c->first_r = req->nregs;
+	for (unsigned int i = 0; i < n; i++)
+		if (full_put(req, (cfg + dmi_data_off) | 1, 0))
+			return 1;
+	full_put(req, cfg, 0);
+	c->n = n;
+	snprintf(c->name, sizeof(c->name), "%#x/%u", cfg, sel);
+	full_nchecks++;
+	return 0;
+}
 
 static uint8_t full_buf[8 << 20];
 static int full_run_once(int video, const char *recipe, const char *out);
@@ -28,7 +81,7 @@ static int full_run_once(int video, const char *recipe, const char *out);
 static int full_recipe(const char *path, struct pix480_full_req *req)
 {
 	FILE *f = fopen(path, "r");
-	char line[256];
+	char line[512];
 
 	if (!f) {
 		perror(path);
@@ -40,15 +93,23 @@ static int full_recipe(const char *path, struct pix480_full_req *req)
 	req->stride = 2048;
 	while (fgets(line, sizeof(line), f)) {
 		unsigned long a, b, c;
+		char file[256];
 		char *s = strchr(line, '#');
 
 		if (s)
 			*s = 0;
 		if (sscanf(line, " reg %li %li", (long *)&a, (long *)&b) == 2) {
-			if (req->nregs >= PIX480_FULL_MAX_REGS)
+			if (full_put(req, a, b))
 				goto bad;
-			req->regs[req->nregs][0] = a;
-			req->regs[req->nregs++][1] = b;
+		} else if (sscanf(line, " read %li", (long *)&a) == 1) {
+			if (full_put(req, a | 1, 0))
+				goto bad;
+		} else if (sscanf(line, " dmimode %li %li", (long *)&a, (long *)&b) == 2) {
+			dmi_cfg_base = a;
+			dmi_data_off = b;
+		} else if (sscanf(line, " dmi %li %li %255s", (long *)&a, (long *)&b, file) == 3) {
+			if (full_dmi(req, a, b, file))
+				goto bad;
 		} else if (sscanf(line, " packer %li", (long *)&a) == 1) {
 			req->packer = a;
 		} else if (sscanf(line, " size %lu %lu %lu", &a, &b, &c) == 3) {
@@ -208,6 +269,7 @@ static int full_run_once(int video, const char *recipe, const char *out)
 		return 1;
 	memset(full_buf, 0xa5, sizeof(full_buf));
 	req.dst = (uintptr_t)full_buf;
+	req.regs = (uintptr_t)full_regs;
 	if (ioctl(video, _IOWR('V', BASE_VIDIOC_PRIVATE + 18, struct pix480_full_req), &req)) {
 		perror("FULL");
 		return 1;
@@ -215,6 +277,36 @@ static int full_run_once(int video, const char *recipe, const char *out)
 	for (int i = 0; i < 16; i++)
 		if (i != 14)
 			printf("%s=%#x%s", label[i], req.result[i], i == 15 ? "\n" : " ");
+	for (unsigned int i = 0; i < req.nregs; i++)
+		if ((full_regs[i][0] & 1) && !(i && (full_regs[i - 1][0] & 1)) &&
+		    !(i + 1 < req.nregs && (full_regs[i + 1][0] & 1)))
+			printf("read %#x = %#x\n", full_regs[i][0] & ~1U, full_regs[i][1]);
+	for (unsigned int k = 0; k < full_nchecks; k++) {
+		struct full_check *c = &full_checks[k];
+		unsigned int bad = 0, first = ~0U;
+
+		for (unsigned int i = 0; i < c->n; i++)
+			if (full_regs[c->first_w + i][1] != full_regs[c->first_r + i][1]) {
+				if (first == ~0U)
+					first = i;
+				bad++;
+			}
+		printf("DMI %s: %u words, %u mismatched", c->name, c->n, bad);
+		if (bad)
+			printf(" (first at %u: wrote %#x read %#x)", first,
+			       full_regs[c->first_w + first][1], full_regs[c->first_r + first][1]);
+		putchar('\n');
+	}
+	if (getenv("RAWOUT")) {
+		FILE *f = fopen(getenv("RAWOUT"), "wb");
+		size_t len = (size_t)req.stride * req.height * ((req.flags & 1) ? 3 : 2) / 2;
+
+		if (!f || fwrite(full_buf, 1, len, f) != len) {
+			perror("RAWOUT");
+			return 1;
+		}
+		fclose(f);
+	}
 	for (unsigned int y = 0; y < req.height; y += 4)
 		for (unsigned int x = 0; x < req.width; x += 4, n++) {
 			unsigned int v = full_px(full_buf, &req, x, y);
