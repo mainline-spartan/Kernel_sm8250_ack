@@ -15,8 +15,8 @@
  * Not described (no mainline driver/binding): MPS MP2650 charger
  * (i2c5 0x5c) and its charge pump (i2c5 0x68), RK826 SuperVOOC MCU
  * (i2c16 0x0a), 2x TFA98xx speaker amplifiers (i2c15 0x34/0x35), OV64B
- * main and OV02B macro sensors, the optical fingerprint sensor (TZ owned)
- * and the audio card.
+ * main and OV02B macro sensors and the audio card. The optical fingerprint
+ * sensor itself is operated by TZ; only its supply and reset are described.
  */
 
 /dts-v1/;
@@ -312,6 +312,22 @@
 		};
 	};
 
+	/*
+	 * JIIOV 0301 optical fingerprint sensor under the display. Its bus
+	 * belongs to TZ (trusted app "ancap64"); Linux switches the supply and
+	 * the reset line. GPIO 9 tells the sensor variants apart (high = Goodix
+	 * G3S, low = JIIOV 0301), GPIO 23 is its interrupt, read by TZ.
+	 */
+	fingerprint {
+		compatible = "jiiov,jv0301";
+
+		reset-gpios = <&tlmm 68 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&vreg_l16a_3p3>;
+
+		pinctrl-0 = <&fp_rst_default>, <&fp_irq_default>, <&fp_id_default>;
+		pinctrl-names = "default";
+	};
+
 	vph_pwr: regulator-vph-pwr {
 		compatible = "regulator-fixed";
 		regulator-name = "vph_pwr";
@@ -436,6 +452,17 @@
 			regulator-name = "vreg_l15a_1p8";
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * fingerprint VDD: vendor 3.024-3.304 V, the sensor asks 3.3 V
+		 * (3.304 V in the 8 mV steps of the LDO)
+		 */
+		vreg_l16a_3p3: ldo16 {
+			regulator-name = "vreg_l16a_3p3";
+			regulator-min-microvolt = <3304000>;
+			regulator-max-microvolt = <3304000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -1183,6 +1210,28 @@
 
 	cam_uw_rst_default: cam-uw-rst-default-state {
 		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	fp_id_default: fp-id-default-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	fp_irq_default: fp-irq-default-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fp_rst_default: fp-rst-default-state {
+		pins = "gpio68";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
