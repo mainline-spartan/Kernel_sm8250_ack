@@ -5,10 +5,22 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
+
+#define AK7375_RESUME_RETRIES		20
+#define AK7375_RESUME_RETRY_US		2000
+
+static bool ramp = true;
+module_param(ramp, bool, 0644);
+MODULE_PARM_DESC(ramp, "Move the lens to and from its rest position in steps");
+
+static unsigned int ramp_delay_us;
+module_param(ramp_delay_us, uint, 0644);
+MODULE_PARM_DESC(ramp_delay_us, "Time between the steps, 0 for the chip default");
 
 struct ak73xx_chipdef {
 	u8 reg_position;
@@ -244,6 +256,13 @@ static void ak7375_remove(struct i2c_client *client)
  * The lens position is gradually moved in units of ctrl_steps,
  * to make the movements smoothly.
  */
+static void ak7375_step_delay(const struct ak73xx_chipdef *cdef)
+{
+	unsigned int us = ramp_delay_us ? ramp_delay_us : cdef->ctrl_delay_us;
+
+	usleep_range(us, us + 10);
+}
+
 static int __maybe_unused ak7375_vcm_suspend(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
@@ -254,14 +273,15 @@ static int __maybe_unused ak7375_vcm_suspend(struct device *dev)
 	if (!ak7375_dev->active)
 		return 0;
 
+	/* Without the ramp, the lens returns to its rest position on its own */
 	for (val = ak7375_dev->focus->val & ~(cdef->ctrl_steps - 1);
-	     val >= 0; val -= cdef->ctrl_steps) {
+	     ramp && val >= 0; val -= cdef->ctrl_steps) {
 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
 				       val << cdef->shift_pos, 2);
 		if (ret)
 			dev_err_once(dev, "%s I2C failure: %d\n",
 				     __func__, ret);
-		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
+		ak7375_step_delay(cdef);
 	}
 
 	if (cdef->has_standby) {
@@ -292,7 +312,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
 	const struct ak73xx_chipdef *cdef = ak7375_dev->cdef;
-	int ret, val;
+	int ret, val, retries;
 
 	if (ak7375_dev->active)
 		return 0;
@@ -305,14 +325,33 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 	/* Wait for vcm to become ready */
 	usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
 
-	ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
-			       cdef->mode_active, 1);
+	/*
+	 * The first transfer after the bus supply comes up can time out
+	 * (seen with AK7377 modules on the CCI of SM8250), so retry the
+	 * first command for a while before giving up.
+	 */
+	for (retries = 0; retries < AK7375_RESUME_RETRIES; retries++) {
+		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+				       cdef->mode_active, 1);
+		if (!ret)
+			break;
+		usleep_range(AK7375_RESUME_RETRY_US,
+			     AK7375_RESUME_RETRY_US + 500);
+	}
 	if (ret) {
 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
+		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+				       ak7375_dev->supplies);
 		return ret;
 	}
+	if (retries)
+		dev_dbg(dev, "ready after %d retries\n", retries);
 
-	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
+	/* The first position write right after leaving standby can be NACKed */
+	usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
+
+	for (val = ramp ? ak7375_dev->focus->val % cdef->ctrl_steps
+		       : ak7375_dev->focus->val;
 	     val <= ak7375_dev->focus->val;
 	     val += cdef->ctrl_steps) {
 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
@@ -320,7 +359,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 		if (ret)
 			dev_err_ratelimited(dev, "%s I2C failure: %d\n",
 						__func__, ret);
-		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
+		ak7375_step_delay(cdef);
 	}
 
 	ak7375_dev->active = true;

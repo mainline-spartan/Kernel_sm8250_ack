@@ -14,6 +14,7 @@
 
 #include "camss.h"
 #include "camss-vfe.h"
+#include "camss-vfe-480-pix.h"
 
 #define VFE_GLOBAL_RESET_CMD		(vfe_is_lite(vfe) ? 0x0c : 0x1c)
 #define	    GLOBAL_RESET_HW_AND_REG	(vfe_is_lite(vfe) ? BIT(1) : BIT(0))
@@ -88,8 +89,6 @@ static inline int bus_irq_mask_0_comp_done(struct vfe_device *vfe, int n)
 #define RDI_WM(n)			((vfe_is_lite(vfe) ? 0 : 23) + (n))
 #define RDI_COMP_GROUP(n)		((vfe_is_lite(vfe) ? 0 : 11) + (n))
 
-#define MAX_VFE_OUTPUT_LINES	4
-
 static void vfe_global_reset(struct vfe_device *vfe)
 {
 	writel_relaxed(IRQ_MASK_0_RESET_ACK, vfe->base + VFE_IRQ_MASK(0));
@@ -100,6 +99,15 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
+	struct vfe480_pix_plan plan;
+
+	/* Dry run only. Keep the live RDI buffers and registers unchanged. */
+	if (!wm && pix->pixelformat == V4L2_PIX_FMT_SBGGR10P &&
+	    vfe480_plan_pix(vfe_is_lite(vfe), pix->width, pix->height,
+			    2048, 1536, 2048, &plan))
+		dev_dbg(vfe->camss->dev,
+			"PIX dry run 2048x1536 crop %#x/%#x Y/UV %u/%u bytes\n",
+			plan.hcrop, plan.vcrop, plan.y_bytes, plan.uv_bytes);
 
 	wm = RDI_WM(wm); /* map to actual WM used (from wm=RDI index) */
 
@@ -154,7 +162,8 @@ static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 
 static void vfe_enable_irq(struct vfe_device *vfe)
 {
-	int i;
+	unsigned int nr_rdi = vfe480_rdi_count(vfe_is_lite(vfe));
+	unsigned int i;
 	u32 bus_irq_mask = 0;
 
 	if (!vfe->stream_count)
@@ -162,7 +171,7 @@ static void vfe_enable_irq(struct vfe_device *vfe)
 		writel(IRQ_MASK_0_RESET_ACK | IRQ_MASK_0_BUS_TOP_IRQ,
 		       vfe->base + VFE_IRQ_MASK(0));
 
-	for (i = 0; i < MAX_VFE_OUTPUT_LINES; i++) {
+	for (i = 0; i < nr_rdi; i++) {
 		/* Enable IRQ for newly added lines, but also keep already running lines's IRQ */
 		if (vfe->line[i].output.state == VFE_OUTPUT_RESERVED ||
 		    vfe->line[i].output.state == VFE_OUTPUT_ON) {
@@ -187,7 +196,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
 	u32 status;
-	int i;
+	unsigned int nr_rdi = vfe480_rdi_count(vfe_is_lite(vfe));
+	unsigned int i;
 
 	status = readl_relaxed(vfe->base + VFE_IRQ_STATUS(0));
 	writel_relaxed(status, vfe->base + VFE_IRQ_CLEAR(0));
@@ -202,13 +212,13 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		writel_relaxed(status, vfe->base + VFE_BUS_IRQ_CLEAR(0));
 		writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
-		for (i = 0; i < MAX_VFE_OUTPUT_LINES; i++) {
+		for (i = 0; i < nr_rdi; i++) {
 			if (status & BUS_IRQ_MASK_0_RDI_RUP(vfe, i))
 				vfe_isr_reg_update(vfe, i);
 		}
 
-		/* Loop through all WMs IRQs */
-		for (i = 0; i < MSM_VFE_IMAGE_MASTERS_NUM; i++) {
+		/* Only RDI completion groups map directly to line IDs. */
+		for (i = 0; i < nr_rdi; i++) {
 			if (status & BUS_IRQ_MASK_0_COMP_DONE(vfe, RDI_COMP_GROUP(i)))
 				vfe_buf_done(vfe, i);
 		}

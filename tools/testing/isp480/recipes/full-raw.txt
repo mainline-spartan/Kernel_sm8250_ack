@@ -1,0 +1,17 @@
+input 4624 3468
+# A: plumbing only. Demosaic and CST off: Bayer samples land in Y.
+reg 0x3090 0x1         # demux period 1
+reg 0x30a4 0x9c        # BGGR even (unverified)
+reg 0x30a8 0xca        # BGGR odd
+reg 0x3094 0x00800080  # demux gains, unity guess Q7
+reg 0x3098 0x00800080
+# FULL (VID) luma output: CRC Y block 0x6860, mirroring the verified RAW_DUMP CRC values.
+size 4624 3468 9248
+packer 0x15            # PLAIN16_10, LSB aligned (as WM10 in RAW_DUMP)
+reg 0x6460 0           # MNDS VID luma off (1:1)
+reg 0x6660 0           # MNDS VID chroma off
+reg 0x6868 4623
+reg 0x686c 3467
+reg 0x6870 0x3fff0000  # clamp
+reg 0x6874 6           # round
+reg 0x6860 0xc01       # crop/round/clamp enable

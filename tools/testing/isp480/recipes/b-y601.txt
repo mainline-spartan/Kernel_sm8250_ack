@@ -1,0 +1,37 @@
+# B: demux + WB(unity) + demosaic + CST BT.601 full range, Y only.
+reg 0x3090 0x1
+reg 0x30a4 0x9c
+reg 0x30a8 0xca
+reg 0x3094 0x00800080
+reg 0x3098 0x00800080
+reg 0x3868 0x00800080  # WB G, B = 1.0 (Q7 guess)
+reg 0x386c 0x80        # WB R
+reg 0x3870 0
+reg 0x3874 0
+reg 0x3878 0x00800080  # demosaic lambdas
+reg 0x387c 0x08000080  # ak, wk
+reg 0x3860 0x1         # demosaic enable
+# CST rows, channel order G,B,R, Q8, 13-bit signed
+reg 0x4068 0x001d0096  # Y: 150 G, 29 B
+reg 0x406c 0x4d        #    77 R
+reg 0x4070 0
+reg 0x4074 0x03ff0000
+reg 0x4078 0x00801fab  # Cb: -85 G, 128 B
+reg 0x407c 0x1fd5      #     -43 R
+reg 0x4080 0x02000000  #     +512
+reg 0x4084 0x03ff0000
+reg 0x4088 0x1feb1f95  # Cr: -107 G, -21 B
+reg 0x408c 0x80        #     128 R
+reg 0x4090 0x02000000
+reg 0x4094 0x03ff0000
+reg 0x4060 0x1         # CST enable
+# FULL (VID) luma output: CRC Y block 0x6860, mirroring the verified RAW_DUMP CRC values.
+size 2048 1536 4096
+packer 0x15            # PLAIN16_10, LSB aligned (as WM10 in RAW_DUMP)
+reg 0x6460 0           # MNDS VID luma off (1:1)
+reg 0x6660 0           # MNDS VID chroma off
+reg 0x6868 2047        # crop pixels 0..2047
+reg 0x686c 1535        # crop lines 0..1535
+reg 0x6870 0x3fff0000  # clamp
+reg 0x6874 6           # round
+reg 0x6860 0xc01       # crop/round/clamp enable
