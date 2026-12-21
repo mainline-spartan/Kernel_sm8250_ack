@@ -454,6 +454,18 @@ config INPUT_KEYSPAN_REMOTE
 	  To compile this driver as a module, choose M here: the module will
 	  be called keyspan_remote.
 
+config INPUT_JIIOV_FP
+	tristate "JIIOV optical fingerprint sensor support"
+	depends on OF && NET
+	help
+	  Say Y here to enable the supply, reset and event interface of a
+	  JIIOV optical under-display fingerprint sensor, as found in the
+	  realme GT Neo 3T. The sensor is operated by a trusted application;
+	  this driver powers and resets it and passes events to its HAL.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called jiiov-fp.
+
 config INPUT_KXTJ9
 	tristate "Kionix KXTJ9 tri-axis digital accelerometer"
 	depends on I2C
