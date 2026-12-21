@@ -8,6 +8,7 @@
 
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/fixp-arith.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
@@ -502,7 +503,7 @@ struct aw8695_data {
 	struct i2c_client *client;
 	struct regmap *regmap;
 	struct gpio_desc *reset_gpio;
-	bool running;
+	u16 magnitude;
 	struct work_struct play_work;
 	/* Parameters from devicetree */
 	u32 f0_preset;
@@ -518,24 +519,23 @@ struct aw8695_data {
 	u8 r_spare;
 	u32 bemf_vthh;
 	u32 bemf_vthl;
+	u8 max_gain;
 };
 
 /*
- * Sine wave representing the magnitude of the drive to be used.
- * Data is encoded in two's complement.
- *   round(84 * sin(x / 16.25))
+ * The SRAM holds one cycle of a sine at the motor's preset f0, played in a
+ * loop. The waveform memory is played at 24 kHz (trimmed by the f0
+ * calibration to the measured f0), so a cycle is 240000 / f0-preset samples,
+ * with f0-preset in 0.1 Hz: 102 for a 235 Hz LRA, 141 for a 170 Hz one.
+ * Samples are two's complement drive levels; the peak is 84 of 127.
  */
-static const u8 aw8695_sine_waveform[] = {
-	0x00, 0x05, 0x0a, 0x0f, 0x14, 0x19, 0x1e, 0x23, 0x28, 0x2c, 0x30, 0x35,
-	0x39, 0x3c, 0x40, 0x43, 0x46, 0x49, 0x4b, 0x4d, 0x4f, 0x51, 0x52, 0x53,
-	0x54, 0x54, 0x54, 0x54, 0x53, 0x52, 0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46,
-	0x43, 0x40, 0x3c, 0x39, 0x35, 0x31, 0x2c, 0x28, 0x23, 0x1f, 0x1a, 0x15,
-	0x10, 0x0b, 0x05, 0x00, 0xfb, 0xf6, 0xf1, 0xec, 0xe7, 0xe2, 0xdd, 0xd9,
-	0xd4, 0xd0, 0xcc, 0xc8, 0xc4, 0xc0, 0xbd, 0xba, 0xb7, 0xb5, 0xb3, 0xb1,
-	0xaf, 0xae, 0xad, 0xac, 0xac, 0xac, 0xac, 0xad, 0xae, 0xaf, 0xb1, 0xb2,
-	0xb5, 0xb7, 0xba, 0xbd, 0xc0, 0xc3, 0xc7, 0xcb, 0xcf, 0xd3, 0xd8, 0xdc,
-	0xe1, 0xe6, 0xeb, 0xf0, 0xf5, 0xfa
-};
+#define AW8695_RAM_RATE_HZ			24000
+#define AW8695_SINE_AMPLITUDE			84
+#define AW8695_SINE_MIN_SAMPLES			16U
+#define AW8695_SINE_MAX_SAMPLES			512U
+
+/* DATDBG scales the RAM data: 0x80 is a gain of 1 */
+#define AW8695_DATDBG_UNITY_GAIN		0x80
 
 /*
  * Header that gets written to AW8695 SRAM that describes the available
@@ -553,19 +553,6 @@ struct aw8695_sram_waveform_header {
 	} __packed waveform_address[1];
 } __packed;
 
-static const struct aw8695_sram_waveform_header sram_waveform_header = {
-	.version = 0x01,
-	.waveform_address = {
-		/* Simple sine wave defined above */
-		{
-			.start_address = cpu_to_be16(AW8695_RAM_BASE_ADDR +
-				sizeof(struct aw8695_sram_waveform_header)),
-			.end_address = cpu_to_be16(AW8695_RAM_BASE_ADDR +
-				sizeof(struct aw8695_sram_waveform_header) +
-				ARRAY_SIZE(aw8695_sine_waveform) - 1),
-		}
-	}
-};
 
 static int aw8695_interrupt_clear(struct aw8695_data *haptics)
 {
@@ -653,7 +640,7 @@ static int aw8695_haptics_play(struct input_dev *dev, void *data,
 	if (!level)
 		level = effect->u.rumble.weak_magnitude;
 
-	haptics->running = level;
+	WRITE_ONCE(haptics->magnitude, level);
 	schedule_work(&haptics->play_work);
 
 	return 0;
@@ -684,11 +671,17 @@ static int aw8695_haptics_stop(struct aw8695_data *haptics)
 	return aw8695_set_work_mode(haptics, AW8695_STANDBY_MODE);
 }
 
-static int aw8695_haptics_start(struct aw8695_data *haptics)
+static int aw8695_haptics_start(struct aw8695_data *haptics, u16 magnitude)
 {
 	int err;
 
 	err = aw8695_haptics_stop(haptics);
+	if (err)
+		return err;
+
+	/* Scale the waveform with the effect's magnitude */
+	err = regmap_write(haptics->regmap, AW8695_DATDBG,
+		DIV_ROUND_UP(magnitude * haptics->max_gain, U16_MAX));
 	if (err)
 		return err;
 
@@ -738,10 +731,11 @@ static void aw8695_haptics_play_work(struct work_struct *work)
 	struct aw8695_data *haptics =
 		container_of(work, struct aw8695_data, play_work);
 	struct device *dev = &haptics->client->dev;
+	u16 magnitude = READ_ONCE(haptics->magnitude);
 	int err;
 
-	if (haptics->running)
-		err = aw8695_haptics_start(haptics);
+	if (magnitude)
+		err = aw8695_haptics_start(haptics, magnitude);
 	else
 		err = aw8695_haptics_stop(haptics);
 
@@ -1156,11 +1150,30 @@ static int aw8695_init(struct aw8695_data *haptics)
 			FIELD_GET(AW8695_LOW_MASK, haptics->bemf_vthl));
 }
 
+static s8 aw8695_sine_sample(unsigned int i, unsigned int samples)
+{
+	s64 v = (s64)fixp_sin32(DIV_ROUND_CLOSEST(i * 360, samples)) *
+		AW8695_SINE_AMPLITUDE;
+
+	/* Round to nearest */
+	return div_s64(v + (v < 0 ? -(S32_MAX / 2) : S32_MAX / 2), S32_MAX);
+}
+
 static int aw8695_ram_init(struct aw8695_data *haptics)
 {
-	unsigned char *ptr;
+	struct aw8695_sram_waveform_header header;
+	unsigned int samples;
+	const u8 *ptr;
 	int err;
 	int i;
+
+	samples = clamp(DIV_ROUND_CLOSEST(AW8695_RAM_RATE_HZ * 10, haptics->f0_preset),
+			AW8695_SINE_MIN_SAMPLES, AW8695_SINE_MAX_SAMPLES);
+	header.version = 0x01;
+	header.waveform_address[0].start_address =
+		cpu_to_be16(AW8695_RAM_BASE_ADDR + sizeof(header));
+	header.waveform_address[0].end_address =
+		cpu_to_be16(AW8695_RAM_BASE_ADDR + sizeof(header) + samples - 1);
 
 	/* Enable SRAM init */
 	err = regmap_update_bits(haptics->regmap, AW8695_SYSCTRL,
@@ -1179,8 +1192,8 @@ static int aw8695_ram_init(struct aw8695_data *haptics)
 		return err;
 
 	/* Write waveform header */
-	ptr = (unsigned char *) &sram_waveform_header;
-	for (i = 0; i < sizeof(sram_waveform_header); i++) {
+	ptr = (const u8 *)&header;
+	for (i = 0; i < sizeof(header); i++) {
 		err = regmap_write(haptics->regmap, AW8695_RAMDATA,
 			ptr[i]);
 		if (err)
@@ -1188,9 +1201,9 @@ static int aw8695_ram_init(struct aw8695_data *haptics)
 	}
 
 	/* Write waveform data */
-	for (i = 0; i < ARRAY_SIZE(aw8695_sine_waveform); i++) {
+	for (i = 0; i < samples; i++) {
 		err = regmap_write(haptics->regmap, AW8695_RAMDATA,
-			aw8695_sine_waveform[i]);
+			(u8)aw8695_sine_sample(i, samples));
 		if (err)
 			return err;
 	}
@@ -1271,6 +1284,8 @@ static int aw8695_probe(struct i2c_client *client)
 	err = of_property_read_u32(dev->of_node, "awinic,f0-preset", &haptics->f0_preset);
 	if (err)
 		return dev_err_probe(dev, err, "Failed to read awinic,f0-preset\n");
+	if (!haptics->f0_preset)
+		return dev_err_probe(dev, -EINVAL, "Invalid awinic,f0-preset\n");
 
 	err = of_property_read_u32(dev->of_node, "awinic,f0-coefficient",
 				   &haptics->f0_coefficient);
@@ -1328,6 +1343,10 @@ static int aw8695_probe(struct i2c_client *client)
 				   &haptics->bemf_vthl);
 	if (err)
 		return dev_err_probe(dev, err, "Failed to read awinic,bemf-lower-threshold\n");
+
+	/* Optional: gain at full effect magnitude */
+	haptics->max_gain = AW8695_DATDBG_UNITY_GAIN;
+	of_property_read_u8(dev->of_node, "awinic,max-gain", &haptics->max_gain);
 
 	haptics->input_dev = devm_input_allocate_device(dev);
 	if (!haptics->input_dev)
