@@ -17,7 +17,7 @@ struct vfe480_pix_plan {
 
 /*
  * Offline geometry for a single full IFE, 1:1 linear NV12, no scaling.
- * Keep RGGB phase and a complete RAW10 packing group at each X boundary.
+ * Keep Bayer phase and a complete RAW10 packing group at each X boundary.
  * Stride is supplied by the caller. DMA alignment still needs validation.
  */
 static inline bool vfe480_plan_pix(bool lite, unsigned int sensor_w,

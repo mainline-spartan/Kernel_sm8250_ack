@@ -2,16 +2,18 @@
 
 Branch `rmx3371-ack-7.3-isp480` starts at ACK device commit `f9fdb7a55`. Worktree `/root/rom/mainline/wt-isp480`. Target the current `rmx3371-ack-7.3` after validation. The existing GitHub main is the separate 7.2 lineage. No fingerprint dependency, GitHub push, merge, ROM edit or phone operation.
 
+[Phase 2 RAW_DUMP implementation, test results and remaining gates](RAW_DUMP.md)
+
 ## Decision
 
-Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. This is a source audit and a compiled dry run. No PIX stream, new register write, hardware zoom, autofocus change or image-quality improvement is claimed.
+Prove a single full IFE using IPP and one RAW_DUMP buffer path before attempting linear NV12. Keep RDI as the default and preserve Vulkan preview and CPU stills. Hardware image quality and power savings remain unmeasured. Phase 2 adds a compiled RAW_DUMP backend with simulated MMIO tests. No production caller is connected. No hardware capture, zoom, autofocus change or image-quality improvement is claimed.
 
 [Register inventory, output limits and violation decoder](registers.md) includes the full and Lite tables. Addresses are byte offsets relative to each named hardware block. A diagnostic ID is not a register address. A downstream maximum of -1 gives no usable bound. The index records named fields available in the referenced headers, not undocumented silicon. See [CAMSS architecture](https://docs.kernel.org/admin-guide/media/qcom_camss.html) for terminology and [original SM8250 series](https://www.spinics.net/lists/linux-media/msg194006.html) for background. Device-specific conclusions below use the local sources.
 
 ## Evidence and boundaries
 
 - ACK files below are relative to drivers/media/platform/qcom/camss at the base commit. Stock reference is kernel_realme_sm8250 at 35afb86a0887, relative to techpack/camera/drivers/cam_isp/isp_hw_mgr/isp_hw. Header hashes are in the index.
-- B50 HAL camera/hal/Camss.cpp selects OV64B RGGB 4624×3468, packed RAW10 stride 5792, CSIPHY2 to CSID0 to VFE0 RDI0. This is the approximately 16 MP mode. Never infer a full 64 MP readout from the sensor name. Packed stride includes 12 bytes of padding per line. Vulkan GpuIsp handles preview with CPU parity checks and fallback. RAW green samples drive contrast AF. Removing RAW access without a statistics replacement risks focus and exposure regressions.
+- B50 HAL camera/hal/Camss.cpp selects OV64B (BGGR bus label, RGGB processing) 4624×3468, packed RAW10 stride 5792, CSIPHY2 to CSID0 to VFE0 RDI0. This is the approximately 16 MP mode. Never infer a full 64 MP readout from the sensor name. Packed stride includes 12 bytes of padding per line. Vulkan GpuIsp handles preview with CPU parity checks and fallback. RAW green samples drive contrast AF. Removing RAW access without a statistics replacement risks focus and exposure regressions.
 - camss.c 2066–2233 and 5695 bind CSID Gen2 and VFE480. Full VFE0/1 expose three RDIs. Lite VFE2/3 have four raw lines. camss.c 5018 creates links by pad index across CSIDs and VFEs. Link presence does not prove physical routing. Restrict the first trial to matched CSID0 and IFE0. Reject Lite, conflicting stream ownership and cross-routing.
 - VFE_LINE_PIX equals 3. camss-vfe.c 1922 and 2111 use that ordinal for formats and alignment. On Lite it aliases RDI3. Recheck all ordinal tests, formats, scaler and selection callbacks before adding a line. Existing formats_pix metadata alone cannot turn on Bayer processing.
 - camss-csid-gen2.c 257–337 configures RDI payload-only and passes VC0. Preserve that code. Add explicit route state for IPP independent of VC. The fourth source cannot indiscriminately mean IPP. On Lite the full IPP offset 0x200 is RDI0.
@@ -65,7 +67,7 @@ Stock vfe_hw/vfe_bus/cam_vfe_bus_ver3.c lines 429–490, 590–640, 1206, 3071�
 
 ## Implementation and validation log
 
-The geometry helper in camss-vfe-480-pix.h has no MMIO. On packed RGGB10 logical WM0 the driver can log a dry run through dev_dbg. It changes no format or DMA programming. It assumes linear output with no vertical padding and 16-byte stride granularity. The first 2048×1536 test covers only a center region, equivalent to about 2.26× digital crop. It cannot be presented as a 1× preview.
+The geometry helper in camss-vfe-480-pix.h has no MMIO. On packed BGGR10 logical WM0 the driver can log a dry run through dev_dbg. It changes no format or DMA programming. It assumes linear output with no vertical padding and 16-byte stride granularity. The first 2048×1536 test covers only a center region, equivalent to about 2.26× digital crop. It cannot be presented as a 1× preview.
 
 |Offline check|Result|
 |---|---|

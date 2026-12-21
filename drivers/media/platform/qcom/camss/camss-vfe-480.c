@@ -102,7 +102,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	struct vfe480_pix_plan plan;
 
 	/* Dry run only. Keep the live RDI buffers and registers unchanged. */
-	if (!wm && pix->pixelformat == V4L2_PIX_FMT_SRGGB10P &&
+	if (!wm && pix->pixelformat == V4L2_PIX_FMT_SBGGR10P &&
 	    vfe480_plan_pix(vfe_is_lite(vfe), pix->width, pix->height,
 			    2048, 1536, 2048, &plan))
 		dev_dbg(vfe->camss->dev,
