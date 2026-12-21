@@ -230,6 +230,22 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	if (!ret) {
 		ret = readl_poll_timeout(base + BUS_IRQ_STATUS0, status,
 					 status & FULL_DONE, 200, 750000);
+		/* Optionally let a second frame through (same buffers, overwritten). */
+		if (!ret && (req->flags & PIX480_FULL_TWO)) {
+			writel(~0U, base + BUS_IRQ_CLEAR0);
+			writel(1, base + BUS_IRQ_GCLEAR);
+			/* Each WM consumes one address per frame: re-arm, then update. */
+			writel(addr, base + WM0_BASE + 0x04);
+			if (req->flags & PIX480_FULL_C)
+				writel(addr + y_bytes, base + WM1_BASE + 0x04);
+			if (stats)
+				for (i = 0; i < STATS_WM_NUM; i++)
+					writel(stats + i * STATS_SLOT, base +
+					       STATS_WM_BASE(STATS_WM_FIRST + i) + 0x04);
+			writel(req->rup ?: 0x41, base + 0x34);
+			ret = readl_poll_timeout(base + BUS_IRQ_STATUS0, status,
+						 status & FULL_DONE, 200, 750000);
+		}
 		if (stats)	/* statistics complete around the end of frame */
 			usleep_range(20000, 25000);
 		pix480_snapshot(vfe, req);

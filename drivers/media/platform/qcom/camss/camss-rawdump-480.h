@@ -52,6 +52,7 @@ void raw480_test_disable(void);
 #define PIX480_FULL_MAX_REGS	8192
 #define PIX480_FULL_C		BIT(0)	/* also write the C plane (WM1) */
 #define PIX480_FULL_STATS	BIT(1)	/* stats WM 12..20 slots after the image */
+#define PIX480_FULL_TWO		BIT(2)	/* wait for a second frame */
 #define PIX480_FULL_READ	BIT(0)	/* in a register offset: read back */
 
 /* Lab request, _IOWR('V', BASE_VIDIOC_PRIVATE + 18, struct pix480_full_req). */

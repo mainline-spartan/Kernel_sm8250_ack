@@ -122,6 +122,8 @@ static int full_recipe(const char *path, struct pix480_full_req *req)
 			req->stride = c;
 		} else if (sscanf(line, " chroma %lu", &a) == 1) {
 			req->flags = (req->flags & ~1u) | (a ? 1 : 0);
+		} else if (sscanf(line, " frames %lu", &a) == 1) {
+			req->flags = (req->flags & ~4u) | (a > 1 ? 4 : 0);	/* capture frame 2 */
 		} else if (sscanf(line, " stats %lu", &a) == 1) {
 			req->flags = (req->flags & ~2u) | (a ? 2 : 0);	/* WM 12..20 slots */
 		} else if (sscanf(line, " rup %li", (long *)&a) == 1) {
