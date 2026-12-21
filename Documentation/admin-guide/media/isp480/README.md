@@ -104,3 +104,5 @@ make ARCH=arm64 LLVM=1 O="$O/out" -j4 "$C/"
 4. Establish known IQ configuration and enable paired FULL output. Validate chroma order, range, color, stride and group completion. Keep CPU AE/AF with a verified RAW or statistics source. Validate BF, AWB BG and HDR BE windows against zoom and sensor coordinates before switching feedback loops.
 5. Compare matched field of view, exposure and lighting across preview, JPEG and video. Measure dropped frames, sustained FPS, latency, power and temperature against the same B50 workload. Exercise focus, flash, camera switching, suspend and fallback. HAL zoom requires its own crop metadata and coordinate work.
 6. Only after hardware results and review, integrate onto the then-current ACK device branch and retest alongside fingerprint changes. Leave 7.2 and GitHub main untouched.
+
+[Hardware NV12 and OPlus Camera compatibility audit](NV12.md)
