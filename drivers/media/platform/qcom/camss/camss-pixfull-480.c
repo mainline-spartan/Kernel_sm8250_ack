@@ -21,9 +21,8 @@
 
 #define PIX_WIDTH	2048U
 #define PIX_HEIGHT	1536U
-#define PIX_BYTES	(8 * SZ_1M)
+#define PIX_MAX_BYTES	(33 * SZ_1M)	/* full 16-bit raw frame fits */
 #define PIX_GUARD	SZ_4K
-#define PIX_ALLOC	(PIX_BYTES + 2 * PIX_GUARD)
 #define IPP_CTRL	0x208
 #define IPP_STATUS	0x254
 #define IPP_CFG0	0x200
@@ -63,7 +62,7 @@ static void pix480_wm(void __iomem *wm, u32 addr, u32 width, u32 height,
 }
 
 /* Defaults for a single full IFE fed by IPP. Userspace overrides follow. */
-static void pix480_camif(void __iomem *base)
+static void pix480_camif(void __iomem *base, u32 in_h)
 {
 	writel(0x78000000, base + 0x2c);
 	writel(0, base + 0x30);			/* no RAW_DUMP tap */
@@ -72,7 +71,7 @@ static void pix480_camif(void __iomem *base)
 	writel(0, base + 0x2674);
 	writel(0, base + 0x2678);
 	writel(~0U, base + 0x267c);
-	writel((20U << 16) | ((PIX_HEIGHT - 1) / 4), base + 0x2680);
+	writel((20U << 16) | ((in_h - 1) / 4), base + 0x2680);
 	writel(0x3ffffff, base + 0xaa08);	/* WM clock gating override */
 }
 
@@ -116,7 +115,7 @@ static void pix480_snapshot(struct vfe_device *vfe, struct pix480_full_req *req)
 /* Called with the pipeline pinned and vfe->stream_lock held. */
 static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 		      struct pix480_full_req *req, u32 (*regs)[2],
-		      dma_addr_t addr, bool *quarantine)
+		      u32 in_w, u32 in_h, dma_addr_t addr, bool *quarantine)
 {
 	struct csid_device *csid = &vfe->camss->csid[0];
 	struct v4l2_subdev *phy = &vfe->camss->csiphy[2].subdev;
@@ -136,9 +135,11 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	    csid->fmt[MSM_CSID_PAD_SINK].width != 4624 ||
 	    csid->fmt[MSM_CSID_PAD_SINK].height != 3468)
 		return -EINVAL;
-	if (!vfe480_plan_pix(false, 4624, 3468, PIX_WIDTH, PIX_HEIGHT,
-			     PIX_WIDTH, &crop))
-		return -EINVAL;
+	/* Centred input crop (in sensor pixels); keep Bayer phase and RAW10 groups. */
+	crop.hcrop = ((4624 - in_w) / 2) & ~3U;
+	crop.vcrop = ((3468 - in_h) / 2) & ~1U;
+	crop.hcrop |= (crop.hcrop + in_w - 1) << 16;
+	crop.vcrop |= (crop.vcrop + in_h - 1) << 16;
 
 	ret = vfe_reset(vfe);
 	if (ret)
@@ -155,7 +156,7 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	    (readl(base + WM0_BASE) & BIT(0)) || (readl(base + WM1_BASE) & BIT(0)))
 		goto restore;
 
-	pix480_camif(base);
+	pix480_camif(base, in_h);
 	/* In order; an offset with bit 0 set reads the register back instead. */
 	for (i = 0; i < req->nregs; i++) {
 		if (regs[i][0] & PIX480_FULL_READ)
@@ -227,7 +228,8 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	bool quarantine = false;
 	u32 (*regs)[2] = NULL;
 	size_t regs_len;
-	u32 y_bytes, total;
+	u32 y_bytes, total, in_w, in_h;
+	size_t alloc;
 	dma_addr_t dma;
 	unsigned int i;
 	u8 *buf;
@@ -241,15 +243,22 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	csid = &camss->csid[0];
 	if (video != &vfe->line[0].video_out || !req->dst)
 		return -EINVAL;
+	/* reserved = input crop, width | height << 16; 0 = 2048x1536. */
+	in_w = req->reserved ? req->reserved & 0xffff : PIX_WIDTH;
+	in_h = req->reserved ? req->reserved >> 16 : PIX_HEIGHT;
+	if (in_w < 64 || in_w > 4624 || (in_w & 3) || in_h < 64 || in_h > 3468 ||
+	    (in_h & 1))
+		return -EINVAL;
 	if (req->nregs > PIX480_FULL_MAX_REGS || req->packer > 0x1f ||
-	    !req->width || req->width > 4096 || !req->height ||
-	    req->height > PIX_HEIGHT || (req->height & 1) ||
-	    req->stride < req->width || req->stride > 8192 || (req->stride & 15))
+	    !req->width || req->width > in_w || !req->height ||
+	    req->height > in_h || (req->height & 1) ||
+	    req->stride < req->width || req->stride > 16384 || (req->stride & 15))
 		return -EINVAL;
 	y_bytes = req->stride * req->height;
 	total = y_bytes + ((req->flags & PIX480_FULL_C) ? y_bytes / 2 : 0);
-	if (total > PIX_BYTES)
+	if (total > PIX_MAX_BYTES)
 		return -ERANGE;
+	alloc = PAGE_ALIGN(total) + 2 * PIX_GUARD;
 	regs_len = array_size(req->nregs, sizeof(*regs));
 	if (req->nregs) {
 		regs = vmemdup_user(u64_to_user_ptr(req->regs), regs_len);
@@ -284,25 +293,25 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	ret = v4l2_pipeline_pm_get(entity);
 	if (ret)
 		goto unpin;
-	buf = dma_alloc_coherent(camss->dev, PIX_ALLOC, &dma, GFP_KERNEL);
+	buf = dma_alloc_coherent(camss->dev, alloc, &dma, GFP_KERNEL);
 	if (!buf) {
 		ret = -ENOMEM;
 		goto power;
 	}
-	if (dma + PIX_ALLOC - 1 > U32_MAX) {
+	if (dma + alloc - 1 > U32_MAX) {
 		ret = -ERANGE;
 		goto free;
 	}
-	memset(buf, 0xa5, PIX_ALLOC);
+	memset(buf, 0xa5, alloc);
 	mutex_lock(&vfe->stream_lock);
-	ret = pix480_run(vfe, sensor, req, regs, dma + PIX_GUARD, &quarantine);
+	ret = pix480_run(vfe, sensor, req, regs, in_w, in_h, dma + PIX_GUARD, &quarantine);
 	mutex_unlock(&vfe->stream_lock);
 	if (quarantine) {
 		raw480_test_disable();
 		goto power;
 	}
 	if (!ret && (memchr_inv(buf, 0xa5, PIX_GUARD) ||
-		     memchr_inv(buf + PIX_GUARD + PIX_BYTES, 0xa5, PIX_GUARD)))
+		     memchr_inv(buf + alloc - PIX_GUARD, 0xa5, PIX_GUARD)))
 		ret = -EOVERFLOW;
 	if (!ret && !memchr_inv(buf + PIX_GUARD, 0xa5, total))
 		ret = -ENODATA;
@@ -323,7 +332,7 @@ long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
 	    copy_to_user(u64_to_user_ptr(req->regs), regs, regs_len))
 		ret = -EFAULT;
 free:
-	dma_free_coherent(camss->dev, PIX_ALLOC, buf, dma);
+	dma_free_coherent(camss->dev, alloc, buf, dma);
 power:
 	v4l2_pipeline_pm_put(entity);
 unpin:

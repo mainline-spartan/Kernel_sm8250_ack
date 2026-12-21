@@ -77,7 +77,7 @@ static int full_dmi(struct pix480_full_req *req, uint32_t cfg, uint32_t sel, con
 	return 0;
 }
 
-static uint8_t full_buf[8 << 20];
+static uint8_t full_buf[33 << 20];
 static int full_run_once(int video, const char *recipe, const char *out);
 
 static int full_recipe(const char *path, struct pix480_full_req *req)
@@ -112,6 +112,8 @@ static int full_recipe(const char *path, struct pix480_full_req *req)
 		} else if (sscanf(line, " dmi %li %li %255s", (long *)&a, (long *)&b, file) == 3) {
 			if (full_dmi(req, a, b, file))
 				goto bad;
+		} else if (sscanf(line, " input %lu %lu", &a, &b) == 2) {
+			req->reserved = a | b << 16;	/* centred sensor crop */
 		} else if (sscanf(line, " packer %li", (long *)&a) == 1) {
 			req->packer = a;
 		} else if (sscanf(line, " size %lu %lu %lu", &a, &b, &c) == 3) {

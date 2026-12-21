@@ -62,7 +62,7 @@ struct pix480_full_req {
 	__u32 height;		/* WM0 lines; WM1 uses height / 2 */
 	__u32 stride;		/* bytes */
 	__u32 rup;		/* register update command, 0 = 0x41 */
-	__u32 reserved;
+	__u32 reserved;		/* input crop: width | height << 16, 0 = 2048x1536 */
 	__u64 dst;		/* user buffer: Y plane, then C plane */
 	__u64 regs;		/* user array of {offset, value}, read-backs filled in */
 	__u32 result[16];	/* status snapshot, [15] = no completion */
