@@ -18,7 +18,14 @@ def exports(binary):
     return {name:int(address,16)&0xffffffff for address,name in
             re.findall(r"^([0-9a-fA-F]+) [Aa] __crc_(\S+)$",out,re.M)}
 
-kernel=exports(args.kernel)
+if args.kernel.name == "Module.symvers":
+    kernel = {}
+    for line in args.kernel.read_text().splitlines():
+        crc, symbol, owner, *_ = line.split()
+        if owner == "vmlinux" and int(crc, 16):
+            kernel[symbol] = int(crc, 16)
+else:
+    kernel = exports(args.kernel)
 assert kernel, "no absolute kernel export CRCs found"
 providers=collections.defaultdict(list)
 for module in mods:
