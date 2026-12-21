@@ -43,11 +43,15 @@
 
 static bool pix480_reg_allowed(u32 off, bool stats)
 {
+	bool read = off & PIX480_FULL_READ;
 	u32 wm;
 
 	off &= ~PIX480_FULL_READ;
 	if (off & 3)
 		return false;
+	/* Top status/debug may be read; core clock gating overrides written. */
+	if ((read && off < 0x100) || off == 0x20 || off == 0x94)
+		return true;
 	/* CORE_CFG_0/1, CAMIF + pixel pipeline and the statistics modules. */
 	if (off == 0x2c || off == 0x30 || (off >= 0x2600 && off <= 0x8ffc))
 		return true;
@@ -162,7 +166,7 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 	void __iomem *base = vfe->base;
 	struct vfe480_pix_plan crop;
 	bool running = false;
-	u32 y_bytes = req->stride * req->height, status;
+	u32 y_bytes = req->stride * req->height, status, cgc0 = 0, cgc1 = 0;
 	int ret, stop, reset;
 	unsigned int i;
 
@@ -198,6 +202,8 @@ static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
 		goto restore;
 
 	pix480_camif(base, in_h);
+	cgc0 = readl(base + 0x20);
+	cgc1 = readl(base + 0x94);
 	if (stats)
 		pix480_stats_wm(base, stats);
 	/* In order; an offset with bit 0 set reads the register back instead. */
@@ -246,6 +252,8 @@ restore:
 	writel(0, base + BUS_IRQ_MASK0);
 	writel(~0U, base + BUS_IRQ_CLEAR0);
 	writel(1, base + BUS_IRQ_GCLEAR);
+	writel(cgc0, base + 0x20);
+	writel(cgc1, base + 0x94);
 	enable_irq(vfe->irq);
 	reset = vfe_reset(vfe);
 	synchronize_irq(vfe->irq);
