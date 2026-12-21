@@ -14,6 +14,11 @@
  *
  * Without the vendor touch and display drivers, touch, UI and screen events
  * come from userspace through netlink_event.
+ *
+ * /proc/touchpanel/fp_enable is created too when no touchscreen driver
+ * provides it: Oplus fingerprint HALs write 1/0 there around every
+ * enroll/authenticate (on stock, it arms the touch panel's fingerprint area
+ * reporting) and fail if it is missing. Here it only keeps the value.
  */
 
 #include <linux/delay.h>
@@ -26,6 +31,8 @@
 #include <linux/mutex.h>
 #include <linux/netlink.h>
 #include <linux/platform_device.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
 #include <linux/regulator/consumer.h>
 #include <linux/skbuff.h>
 #include <linux/sprintf.h>
@@ -75,6 +82,50 @@ struct jiiov_fp {
 
 /* Netlink protocols are global, so there is one socket for one sensor. */
 static struct sock *jiiov_fp_sock;
+
+static struct proc_dir_entry *jiiov_fp_tp_dir;
+static int jiiov_fp_tp_enable;
+
+static ssize_t jiiov_fp_tp_read(struct file *file, char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	char s[4];
+	int n = scnprintf(s, sizeof(s), "%d\n", READ_ONCE(jiiov_fp_tp_enable));
+
+	return simple_read_from_buffer(buf, count, ppos, s, n);
+}
+
+static ssize_t jiiov_fp_tp_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	int val, ret;
+
+	ret = kstrtoint_from_user(buf, count, 0, &val);
+	if (ret)
+		return ret;
+	WRITE_ONCE(jiiov_fp_tp_enable, val);
+	return count;
+}
+
+static const struct proc_ops jiiov_fp_tp_ops = {
+	.proc_read = jiiov_fp_tp_read,
+	.proc_write = jiiov_fp_tp_write,
+	.proc_lseek = default_llseek,
+};
+
+static void jiiov_fp_tp_create(struct device *dev)
+{
+	jiiov_fp_tp_dir = proc_mkdir("touchpanel", NULL);
+	if (!jiiov_fp_tp_dir) {
+		dev_info(dev, "/proc/touchpanel exists, not adding fp_enable\n");
+		return;
+	}
+	if (!proc_create("fp_enable", 0666, jiiov_fp_tp_dir, &jiiov_fp_tp_ops)) {
+		proc_remove(jiiov_fp_tp_dir);
+		jiiov_fp_tp_dir = NULL;
+		dev_warn(dev, "could not create /proc/touchpanel/fp_enable\n");
+	}
+}
 
 static int jiiov_fp_send(const void *data, size_t len)
 {
@@ -323,6 +374,8 @@ static int jiiov_fp_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, fp);
+	jiiov_fp_tp_create(dev);
+
 	return 0;
 }
 
@@ -334,6 +387,8 @@ static void jiiov_fp_remove(struct platform_device *pdev)
 	netlink_kernel_release(jiiov_fp_sock);
 	jiiov_fp_sock = NULL;
 	jiiov_fp_set_power(fp, false);
+	proc_remove(jiiov_fp_tp_dir);
+	jiiov_fp_tp_dir = NULL;
 }
 
 static const struct of_device_id jiiov_fp_of_match[] = {
