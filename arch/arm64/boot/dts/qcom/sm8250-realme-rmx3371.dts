@@ -14,9 +14,9 @@
  *
  * Not described (no mainline driver/binding): MPS MP2650 charger
  * (i2c5 0x5c) and its charge pump (i2c5 0x68), RK826 SuperVOOC MCU
- * (i2c16 0x0a), 2x TFA98xx speaker amplifiers (i2c15 0x34/0x35), AW8697
- * haptics (i2c11 0x5a), OV64B main and OV02B macro sensors, the optical
- * fingerprint sensor (TZ owned) and the audio card.
+ * (i2c16 0x0a), 2x TFA98xx speaker amplifiers (i2c15 0x34/0x35), OV64B
+ * main and OV02B macro sensors, the optical fingerprint sensor (TZ owned)
+ * and the audio card.
  */
 
 /dts-v1/;
@@ -704,6 +704,15 @@
 	};
 };
 
+/*
+ * No driver binds the crypto engine (QCE is BROKEN-gated in this kernel), and
+ * while it waits fw_devlink keeps the interconnect sync_state() pending, so the
+ * boot-time bandwidth votes are never dropped.
+ */
+&crypto {
+	status = "disabled";
+};
+
 &gpu {
 	status = "okay";
 };
@@ -1179,6 +1188,13 @@
 		bias-disable;
 	};
 
+	haptics_irq_default: haptics-irq-default-state {
+		pins = "gpio47";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 	nfc_en_default: nfc-en-default-state {
 		pins = "gpio83", "gpio110";
 		function = "gpio";
@@ -1307,6 +1323,36 @@
 
 &i2c11 {
 	status = "okay";
+
+	/*
+	 * AW8697 LRA driver (vendor kona-mtp.dtsi: IRQ GPIO47, reset GPIO72,
+	 * motor type 815, a 170 Hz LRA; f0 measures 173 Hz). The vendor driver
+	 * builds the tuning in; these are Awinic's defaults for a 170 Hz LRA,
+	 * as on the OnePlus 8 series. Full strength at 75 % gain is closest to
+	 * the stock ROM's vibration.
+	 */
+	haptics@5a {
+		compatible = "awinic,aw8697";
+		reg = <0x5a>;
+		interrupts-extended = <&tlmm 47 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 72 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&haptics_irq_default>;
+		pinctrl-names = "default";
+		awinic,f0-preset = <1700>;
+		awinic,f0-coefficient = <260>;
+		awinic,f0-calibration-percent = <7>;
+		awinic,drive-level = <105>;
+		awinic,f0-detection-play-time = <5>;
+		awinic,f0-detection-wait-time = <3>;
+		awinic,f0-detection-repeat = <2>;
+		awinic,f0-detection-trace = <15>;
+		awinic,boost-debug = /bits/ 8 <0x30 0xeb 0xd4>;
+		awinic,tset = /bits/ 8 <0x12>;
+		awinic,r-spare = /bits/ 8 <0x68>;
+		awinic,bemf-upper-threshold = <4104>;
+		awinic,bemf-lower-threshold = <1016>;
+		awinic,max-gain = /bits/ 8 <0x60>;
+	};
 };
 
 /* Debug UART (vendor qupv3_se12_2uart) */
