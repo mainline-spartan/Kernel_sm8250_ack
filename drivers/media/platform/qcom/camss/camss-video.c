@@ -611,6 +611,11 @@ static int video_s_input(struct file *file, void *fh, unsigned int input)
 static long camss_private_ioctl(struct file *file, void *priv, bool valid_prio,
 				unsigned int cmd, void *arg)
 {
+	if (cmd == _IOWR('V', BASE_VIDIOC_PRIVATE + 18, struct pix480_full_req)) {
+		if (!valid_prio)
+			return -EBUSY;
+		return pix480_full_capture(video_drvdata(file), arg);
+	}
 	if (cmd != _IOW('V', BASE_VIDIOC_PRIVATE + 17, __u64))
 		return -ENOTTY;
 	if (!valid_prio)

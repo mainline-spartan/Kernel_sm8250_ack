@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 static uint16_t frame[2048 * 1536];
+#include "full-client.c"
 static uint16_t reference[2048 * 1536];
 static struct media_entity_desc e[5];
 static const char *const names[] = {
@@ -216,9 +217,10 @@ int main(int argc, char **argv)
 		result = 0;
 		goto out;
 	}
-	if (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--rdi") &&
-			  strcmp(argv[1], "--compare"))) {
-		fprintf(stderr, "Use --probe, --rdi, --capture or --compare\n");
+	if (!(argc == 4 && !strcmp(argv[1], "--full")) &&
+	    (argc != 2 || (strcmp(argv[1], "--capture") && strcmp(argv[1], "--rdi") &&
+			   strcmp(argv[1], "--compare")))) {
+		fprintf(stderr, "Use --probe, --rdi, --capture, --compare or --full RECIPE OUT.png\n");
 		goto out;
 	}
 	for (int i = 1; i <= 2; i++) {
@@ -270,6 +272,10 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "--rdi")) {
 		result = rdi_check(video);
+		goto out;
+	}
+	if (!strcmp(argv[1], "--full")) {
+		result = full_run(video, argv[2], argv[3]);
 		goto out;
 	}
 	if (!strcmp(argv[1], "--compare")) {

@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Isolated one-shot Titan 480 FULL (video) output experiment.
+ *
+ * Lab interface for bringing up the IFE pixel pipeline: CSID0 IPP crops the
+ * OV64B frame, userspace supplies the pixel pipeline module programming
+ * (bounded to the core configuration words and the CAMIF/PP register window),
+ * and WM0 (Y) / WM1 (C) write one frame into a coherent kernel buffer that is
+ * copied out after a clean halt. Shares the gating of the RAW_DUMP experiment:
+ * raw480_test must be set, CAP_SYS_ADMIN, idle OV64B graph on VFE0 line 0.
+ */
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
+#include <linux/sizes.h>
+#include <linux/uaccess.h>
+#include <media/v4l2-mc.h>
+#include "camss.h"
+#include "camss-rawdump-480.h"
+#include "camss-vfe-480-pix.h"
+
+#define PIX_WIDTH	2048U
+#define PIX_HEIGHT	1536U
+#define PIX_BYTES	(8 * SZ_1M)
+#define PIX_GUARD	SZ_4K
+#define PIX_ALLOC	(PIX_BYTES + 2 * PIX_GUARD)
+#define IPP_CTRL	0x208
+#define IPP_STATUS	0x254
+#define IPP_CFG0	0x200
+#define IPP_ENABLE	BIT(31)
+#define BUS_IRQ_MASK0	0xaa18
+#define BUS_IRQ_CLEAR0	0xaa20
+#define BUS_IRQ_STATUS0	0xaa28
+#define BUS_IRQ_GCLEAR	0xaa30
+#define WM0_BASE	0xac00
+#define WM1_BASE	0xad00
+#define FULL_DONE	BIT(6)	/* composite group 0: WM0/WM1 */
+
+static bool pix480_reg_allowed(u32 off)
+{
+	if (off & 3)
+		return false;
+	/* CORE_CFG_0/1 and the CAMIF + pixel pipeline module window. */
+	return off == 0x2c || off == 0x30 || (off >= 0x2600 && off <= 0x7ffc);
+}
+
+static void pix480_wm(void __iomem *wm, u32 addr, u32 width, u32 height,
+		      u32 stride, u32 packer)
+{
+	writel(0xf, wm + 0x64);			/* burst limit */
+	writel(height << 16 | width, wm + 0x0c);
+	writel(0, wm + 0x10);
+	writel(stride, wm + 0x14);
+	writel(packer, wm + 0x18);
+	writel(0, wm + 0x30);			/* IRQ subsample period/pattern */
+	writel(1, wm + 0x34);
+	writel(0, wm + 0x38);			/* frame drop period/pattern */
+	writel(1, wm + 0x3c);
+	writel(stride * height, wm + 0x08);	/* frame increment */
+	writel(addr, wm + 0x04);
+	writel(1, wm);				/* enable, frame based */
+}
+
+/* Defaults for a single full IFE fed by IPP. Userspace overrides follow. */
+static void pix480_camif(void __iomem *base)
+{
+	writel(0x78000000, base + 0x2c);
+	writel(0, base + 0x30);			/* no RAW_DUMP tap */
+	writel(0x101, base + 0x2660);		/* CAMIF + IFE output, RGGB */
+	writel(0, base + 0x2670);
+	writel(0, base + 0x2674);
+	writel(0, base + 0x2678);
+	writel(~0U, base + 0x267c);
+	writel((20U << 16) | ((PIX_HEIGHT - 1) / 4), base + 0x2680);
+	writel(0x3ffffff, base + 0xaa08);	/* WM clock gating override */
+}
+
+static int pix480_halt(struct vfe_device *vfe, bool *running)
+{
+	void __iomem *csid = vfe->camss->csid[0].base;
+	u32 val;
+	int ret;
+
+	if (!*running)
+		return 0;
+	writel(readl(csid + IPP_CTRL) & ~3U, csid + IPP_CTRL);
+	ret = readl_poll_timeout(csid + IPP_STATUS, val, val & BIT(0), 1000, 100000);
+	writel(0, vfe->base + WM0_BASE);
+	writel(0, vfe->base + WM1_BASE);
+	writel(readl(csid + IPP_CFG0) & ~IPP_ENABLE, csid + IPP_CFG0);
+	*running = false;
+	return ret;
+}
+
+static void pix480_snapshot(struct vfe_device *vfe, struct pix480_full_req *req)
+{
+	void __iomem *base = vfe->base, *csid = vfe->camss->csid[0].base;
+
+	req->result[0] = readl(base + BUS_IRQ_STATUS0);
+	req->result[1] = readl(base + 0xaa2c);		/* bus status 1 */
+	req->result[2] = readl(base + 0x54);		/* top status 0..2 */
+	req->result[3] = readl(base + 0x58);
+	req->result[4] = readl(base + 0x5c);
+	req->result[5] = readl(base + 0xaa68);		/* overflow */
+	req->result[6] = readl(base + 0xaa70);		/* image size violation */
+	req->result[7] = readl(base + 0x74);		/* PP violation id */
+	req->result[8] = readl(csid + IPP_STATUS);
+	req->result[9] = readl(csid + 0x20);		/* RX IRQ status */
+	req->result[10] = readl(csid + 0x30);		/* IPP IRQ status */
+	req->result[11] = readl(base + 0x2604);		/* CAMIF status */
+	req->result[12] = readl(base + 0x68);		/* diag */
+	req->result[13] = readl(base + 0xaa64);		/* CCIF violation */
+}
+
+/* Called with the pipeline pinned and vfe->stream_lock held. */
+static int pix480_run(struct vfe_device *vfe, struct v4l2_subdev *sensor,
+		      struct pix480_full_req *req, dma_addr_t addr,
+		      bool *quarantine)
+{
+	struct csid_device *csid = &vfe->camss->csid[0];
+	struct v4l2_subdev *phy = &vfe->camss->csiphy[2].subdev;
+	void __iomem *base = vfe->base;
+	struct vfe480_pix_plan crop;
+	bool running = false;
+	u32 y_bytes = req->stride * req->height, status;
+	int ret, stop, reset;
+	unsigned int i;
+
+	if (vfe->stream_count || csid->phy.en_vc != BIT(0))
+		return -EBUSY;
+	if (csid_is_lite(csid) || csid->phy.csiphy_id != 2 ||
+	    csid->testgen.enabled || csid->tpg_linked)
+		return -EOPNOTSUPP;
+	if (csid->fmt[MSM_CSID_PAD_SINK].code != MEDIA_BUS_FMT_SBGGR10_1X10 ||
+	    csid->fmt[MSM_CSID_PAD_SINK].width != 4624 ||
+	    csid->fmt[MSM_CSID_PAD_SINK].height != 3468)
+		return -EINVAL;
+	if (!vfe480_plan_pix(false, 4624, 3468, PIX_WIDTH, PIX_HEIGHT,
+			     PIX_WIDTH, &crop))
+		return -EINVAL;
+
+	ret = vfe_reset(vfe);
+	if (ret)
+		return ret;
+	disable_irq(vfe->irq);
+	writel(~0U, base + BUS_IRQ_CLEAR0);
+	writel(1, base + BUS_IRQ_GCLEAR);
+	writel(FULL_DONE, base + BUS_IRQ_MASK0);
+	raw480_rx(csid);
+
+	ret = -EBUSY;
+	if (!(readl(csid->base + IPP_STATUS) & BIT(0)) ||
+	    (readl(csid->base + IPP_CFG0) & IPP_ENABLE) ||
+	    (readl(base + WM0_BASE) & BIT(0)) || (readl(base + WM1_BASE) & BIT(0)))
+		goto restore;
+
+	pix480_camif(base);
+	for (i = 0; i < req->nregs; i++)
+		writel(req->regs[i][1], base + req->regs[i][0]);
+	raw480_ipp_setup(csid->base, &crop);
+	pix480_wm(base + WM0_BASE, addr, req->width, req->height, req->stride,
+		  req->packer);
+	if (req->flags & PIX480_FULL_C)
+		pix480_wm(base + WM1_BASE, addr + y_bytes, req->width,
+			  req->height / 2, req->stride, req->packer);
+	running = true;
+	writel(req->rup ?: 0x41, base + 0x34);
+	writel(1, csid->base + IPP_CTRL);
+
+	ret = v4l2_subdev_call(phy, video, s_stream, 1);
+	if (ret)
+		goto halt;
+	ret = v4l2_subdev_call(sensor, video, s_stream, 1);
+	if (!ret) {
+		ret = readl_poll_timeout(base + BUS_IRQ_STATUS0, status,
+					 status & FULL_DONE, 200, 750000);
+		pix480_snapshot(vfe, req);
+		/* A boundary halt needs SOF/EOF from a still-running source. */
+		stop = pix480_halt(vfe, &running);
+		if (!ret)
+			ret = stop;
+		stop = v4l2_subdev_call(sensor, video, s_stream, 0);
+		if (!ret)
+			ret = stop;
+	}
+	stop = v4l2_subdev_call(phy, video, s_stream, 0);
+	if (!ret)
+		ret = stop;
+halt:
+	stop = pix480_halt(vfe, &running);
+	if (!ret)
+		ret = stop;
+restore:
+	writel(0, base + BUS_IRQ_MASK0);
+	writel(~0U, base + BUS_IRQ_CLEAR0);
+	writel(1, base + BUS_IRQ_GCLEAR);
+	enable_irq(vfe->irq);
+	reset = vfe_reset(vfe);
+	synchronize_irq(vfe->irq);
+	csid->phy.need_vc_update = true;
+	if (reset) {
+		*quarantine = true;
+		dev_err(vfe->camss->dev, "PIX FULL reset failed, retaining DMA allocation\n");
+		return reset;
+	}
+	dev_info(vfe->camss->dev,
+		 "PIX FULL %d bus=%#x top=%#x/%#x/%#x ovf=%#x size=%#x viol=%#x ipp=%#x\n",
+		 ret, req->result[0], req->result[2], req->result[3], req->result[4],
+		 req->result[5], req->result[6], req->result[7], req->result[10]);
+	return ret;
+}
+
+long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req)
+{
+	struct camss *camss = video->camss;
+	struct media_entity *entity = &video->vdev.entity;
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	struct vfe_device *vfe;
+	struct csid_device *csid;
+	bool quarantine = false;
+	u32 y_bytes, total;
+	dma_addr_t dma;
+	unsigned int i;
+	u8 *buf;
+	long ret;
+
+	if (!raw480_test_enabled() || !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (camss->res->version != CAMSS_8250)
+		return -ENODEV;
+	vfe = &camss->vfe[0];
+	csid = &camss->csid[0];
+	if (video != &vfe->line[0].video_out || !req->dst)
+		return -EINVAL;
+	if (req->nregs > PIX480_FULL_MAX_REGS || req->packer > 0x1f ||
+	    !req->width || req->width > 4096 || !req->height ||
+	    req->height > PIX_HEIGHT || (req->height & 1) ||
+	    req->stride < req->width || req->stride > 8192 || (req->stride & 15))
+		return -EINVAL;
+	for (i = 0; i < req->nregs; i++)
+		if (!pix480_reg_allowed(req->regs[i][0]))
+			return -EACCES;
+	y_bytes = req->stride * req->height;
+	total = y_bytes + ((req->flags & PIX480_FULL_C) ? y_bytes / 2 : 0);
+	if (total > PIX_BYTES)
+		return -ERANGE;
+	memset(req->result, 0, sizeof(req->result));
+
+	mutex_lock(&video->q_lock);
+	ret = -EBUSY;
+	if (vb2_is_busy(&video->vb2_q))
+		goto unlock;
+	ret = video_device_pipeline_alloc_start(&video->vdev);
+	if (ret)
+		goto unlock;
+	ret = -ENOLINK;
+	if (!raw480_pads_linked(&vfe->line[0].subdev.entity.pads[0],
+				&csid->pads[MSM_CSID_PAD_FIRST_SRC]) ||
+	    !raw480_pads_linked(&csid->pads[0],
+				&camss->csiphy[2].subdev.entity.pads[1]))
+		goto unpin;
+	sensor_pad = camss_find_sensor_pad(entity);
+	if (!sensor_pad || strncmp(sensor_pad->entity->name, "ov64b ", 6))
+		goto unpin;
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	ret = v4l2_pipeline_pm_get(entity);
+	if (ret)
+		goto unpin;
+	buf = dma_alloc_coherent(camss->dev, PIX_ALLOC, &dma, GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto power;
+	}
+	if (dma + PIX_ALLOC - 1 > U32_MAX) {
+		ret = -ERANGE;
+		goto free;
+	}
+	memset(buf, 0xa5, PIX_ALLOC);
+	mutex_lock(&vfe->stream_lock);
+	ret = pix480_run(vfe, sensor, req, dma + PIX_GUARD, &quarantine);
+	mutex_unlock(&vfe->stream_lock);
+	if (quarantine) {
+		raw480_test_disable();
+		goto power;
+	}
+	if (!ret && (memchr_inv(buf, 0xa5, PIX_GUARD) ||
+		     memchr_inv(buf + PIX_GUARD + PIX_BYTES, 0xa5, PIX_GUARD)))
+		ret = -EOVERFLOW;
+	if (!ret && !memchr_inv(buf + PIX_GUARD, 0xa5, total))
+		ret = -ENODATA;
+	/* Copy the frame out even on timeout: partial output aids bring-up. */
+	if ((!ret || ret == -ETIMEDOUT) &&
+	    copy_to_user(u64_to_user_ptr(req->dst), buf + PIX_GUARD, total))
+		ret = -EFAULT;
+	/*
+	 * The V4L2 core copies the request (and its status snapshot) back only
+	 * on success: report a missing completion through result[15] instead.
+	 */
+	if (ret == -ETIMEDOUT) {
+		req->result[15] = 1;
+		ret = 0;
+	}
+free:
+	dma_free_coherent(camss->dev, PIX_ALLOC, buf, dma);
+power:
+	v4l2_pipeline_pm_put(entity);
+unpin:
+	video_device_pipeline_stop(&video->vdev);
+unlock:
+	mutex_unlock(&video->q_lock);
+	return ret;
+}

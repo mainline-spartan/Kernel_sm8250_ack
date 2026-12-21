@@ -24,6 +24,21 @@ static bool raw480_link(struct media_pad *sink, struct media_pad *source)
 	       media_pad_remote_pad_unique(source) == sink;
 }
 
+bool raw480_pads_linked(struct media_pad *sink, struct media_pad *source)
+{
+	return raw480_link(sink, source);
+}
+
+bool raw480_test_enabled(void)
+{
+	return READ_ONCE(raw480_test);
+}
+
+void raw480_test_disable(void)
+{
+	WRITE_ONCE(raw480_test, false);
+}
+
 static int raw480_wait(struct vfe_device *vfe, struct raw480 *raw)
 {
 	void __iomem *base = vfe->base;

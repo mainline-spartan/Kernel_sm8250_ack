@@ -23,7 +23,7 @@
 #define WM10_PLAIN16_10	(5U | BIT(4))
 
 /* Only VC0/CID0, decoded RAW10. Leave the receiver halted until WM is ready. */
-static void raw480_ipp(void __iomem *base, const struct vfe480_pix_plan *crop)
+void raw480_ipp_setup(void __iomem *base, const struct vfe480_pix_plan *crop)
 {
 	u32 cfg = IPP_RAW10 | IPP_STORE_CROP | IPP_MEASURE;
 
@@ -108,7 +108,7 @@ int raw480_start(struct raw480 *raw, struct vfe_device *vfe, u64 addr,
 	if (ret)
 		return ret;
 
-	raw480_ipp(csid->base, &crop);
+	raw480_ipp_setup(csid->base, &crop);
 	raw480_wm(vfe->base + WM10_BASE, addr, stride);
 	raw->owner = vfe;
 	ret = ops->latch(vfe);

@@ -41,4 +41,32 @@ int raw480_halt(struct raw480 *raw);
 void raw480_rx(struct csid_device *csid);
 long raw480_capture(struct camss_video *video, u64 destination);
 
+/* Shared with the FULL output experiment (camss-pixfull-480.c). */
+struct vfe480_pix_plan;
+struct media_pad;
+void raw480_ipp_setup(void __iomem *csid_base, const struct vfe480_pix_plan *crop);
+bool raw480_pads_linked(struct media_pad *sink, struct media_pad *source);
+bool raw480_test_enabled(void);
+void raw480_test_disable(void);
+
+#define PIX480_FULL_MAX_REGS	160
+#define PIX480_FULL_C		BIT(0)	/* also write the C plane (WM1) */
+
+/* Lab request, _IOWR('V', BASE_VIDIOC_PRIVATE + 18, struct pix480_full_req). */
+struct pix480_full_req {
+	__u32 nregs;
+	__u32 flags;
+	__u32 packer;		/* WM packer cfg */
+	__u32 width;		/* WM0 width (pixels) */
+	__u32 height;		/* WM0 lines; WM1 uses height / 2 */
+	__u32 stride;		/* bytes */
+	__u32 rup;		/* register update command, 0 = 0x41 */
+	__u32 reserved;
+	__u64 dst;		/* user buffer: Y plane, then C plane */
+	__u32 result[16];	/* status snapshot, [15] = no completion */
+	__u32 regs[PIX480_FULL_MAX_REGS][2];	/* offset, value */
+};
+
+long pix480_full_capture(struct camss_video *video, struct pix480_full_req *req);
+
 #endif
