@@ -175,6 +175,7 @@ struct edt_ft5x06_ts_data {
 	bool has_gestures;
 	bool double_tap_enable;
 	bool fod_wake_enable;
+	bool panel_off;
 	bool gesture_mode;
 	bool fod_down;
 	/* Finger on the fingerprint area, read through fod_state */
@@ -243,6 +244,8 @@ static void edt_ft3658u_update_gesture_mode(struct edt_ft5x06_ts_data *tsdata,
 	bool want = panel_off &&
 		    (tsdata->double_tap_enable || tsdata->fod_wake_enable);
 	int error;
+
+	tsdata->panel_off = panel_off;
 
 	if (want) {
 		error = edt_ft3658u_enter_gestures(tsdata);
@@ -772,8 +775,8 @@ static ssize_t edt_ft3658u_gesture_store(struct device *dev, const char *buf,
 
 	mutex_lock(&tsdata->mutex);
 	*field = val;
-	/* Already in gesture mode, so the panel is off: apply now. */
-	if (tsdata->gesture_mode)
+	/* With the panel on, the next panel_unpreparing applies it. */
+	if (tsdata->panel_off)
 		edt_ft3658u_update_gesture_mode(tsdata, true);
 	mutex_unlock(&tsdata->mutex);
 	return count;
@@ -1612,6 +1615,8 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 							    "edt-ft5x06-gesture");
 		if (!tsdata->gesture_ws)
 			return -ENOMEM;
+		/* Adding the follower calls panel_prepared if the panel is on. */
+		tsdata->panel_off = true;
 		tsdata->panel_follower.funcs = &edt_ft3658u_panel_follower_funcs;
 		error = devm_drm_panel_add_follower(&client->dev,
 						    &tsdata->panel_follower);
