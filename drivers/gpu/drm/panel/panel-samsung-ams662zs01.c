@@ -502,17 +502,18 @@ static int ams662zs01_bl_update_status(struct backlight_device *bl)
 
 	mutex_lock(&ctx->hbm_lock);
 
-	/* In HBM the level is held; leaving HBM applies the current one */
-	if (ctx->hbm)
+	/*
+	 * In HBM the level is held; leaving HBM applies the current one.
+	 * While the panel is off nothing can be sent; the backlight is
+	 * updated again once the panel is enabled.
+	 */
+	if (!ctx->on || ctx->hbm)
 		goto out;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	/* 0x51 takes the 11/12-bit value big endian */
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		goto out;
-	ret = 0;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
