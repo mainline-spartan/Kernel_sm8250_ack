@@ -1884,75 +1884,58 @@
 			thermal-sensors = <&pm8150l_adc_tm 1>;
 
 			/*
-			 * Staged: 48 C takes the top off the prime core, 51 C the big cores and GPU, 54 C limits further
-			 * (b8 stress test: board 56 C with only the first two stages).
-			 * The "hot" trips do nothing in the kernel: they only make it send trip-crossed events, which
-			 * the Android thermal HAL turns into the thermal status (thermal-rmx3371.json: 46 light,
-			 * 48 moderate, 51 severe, 54 critical, 57 emergency, 65 shutdown).
+			 * One trip = one fixed limit (lower == upper), so the limit follows the temperature and
+			 * not the trend. With ranges step_wise moved all limits on every ADC step (0.07 C):
+			 * 57 changes of the prime limit in 5 minutes of load.
+			 * Idea from the Oplus gear table (sys_thermal_control_config.xml), with small steps.
 			 */
 			trips {
-				trip-light {
-					temperature = <46000>;
-					hysteresis = <2000>;
-					type = "hot";
-				};
+				skin_c1: trip-c1 { temperature = <44000>; hysteresis = <1500>; type = "passive"; };
+				skin_c2: trip-c2 { temperature = <45000>; hysteresis = <1500>; type = "passive"; };
+				skin_c3: trip-c3 { temperature = <46000>; hysteresis = <1500>; type = "passive"; };
+				skin_c4: trip-c4 { temperature = <47000>; hysteresis = <1500>; type = "passive"; };
+				skin_c5: trip-c5 { temperature = <48000>; hysteresis = <1500>; type = "passive"; };
+				skin_c6: trip-c6 { temperature = <49000>; hysteresis = <1500>; type = "passive"; };
+				skin_c7: trip-c7 { temperature = <50000>; hysteresis = <1500>; type = "passive"; };
+				skin_c8: trip-c8 { temperature = <51000>; hysteresis = <1500>; type = "passive"; };
+				skin_c9: trip-c9 { temperature = <52000>; hysteresis = <1500>; type = "passive"; };
+				skin_c10: trip-c10 { temperature = <53000>; hysteresis = <1500>; type = "passive"; };
+				skin_c11: trip-c11 { temperature = <55000>; hysteresis = <2000>; type = "passive"; };
+				skin_c12: trip-c12 { temperature = <58000>; hysteresis = <3000>; type = "passive"; };
 
-				skin_msm_prime: trip-prime {
-					temperature = <48000>;
-					hysteresis = <2000>;
-					type = "passive";
-				};
+				/* GPU steps change the heat more than one CPU step: more hysteresis */
+				skin_g1: trip-g1 { temperature = <47000>; hysteresis = <4000>; type = "passive"; };
+				skin_g2: trip-g2 { temperature = <49000>; hysteresis = <3000>; type = "passive"; };
+				skin_g3: trip-g3 { temperature = <51000>; hysteresis = <2000>; type = "passive"; };
+				skin_g4: trip-g4 { temperature = <52000>; hysteresis = <2000>; type = "passive"; };
+				skin_g5: trip-g5 { temperature = <53000>; hysteresis = <2000>; type = "passive"; };
 
-				skin_msm_big: trip-big {
-					temperature = <51000>;
-					hysteresis = <2000>;
-					type = "passive";
-				};
-
-				skin_msm_deep: trip-critical {
-					temperature = <54000>;
-					hysteresis = <2000>;
-					type = "passive";
-				};
-
-				trip-emergency {
-					temperature = <57000>;
-					hysteresis = <2000>;
-					type = "hot";
-				};
-
-				trip-shutdown {
-					temperature = <65000>;
-					hysteresis = <2000>;
-					type = "hot";
-				};
+				/* only reported to Android, same numbers as thermal-rmx3371.json */
+				trip-severe { temperature = <54000>; hysteresis = <2000>; type = "hot"; };
+				trip-critical { temperature = <57000>; hysteresis = <2000>; type = "hot"; };
+				trip-emergency { temperature = <60000>; hysteresis = <2000>; type = "hot"; };
+				trip-shutdown { temperature = <65000>; hysteresis = <2000>; type = "hot"; };
 			};
 
 			cooling-maps {
-				/*
-				 * Limited ranges: the skin trips only take the top off (prime >= ~2.0 GHz,
-				 * big >= ~1.8 GHz, GPU top 3 steps); the TSENS zones (90/95 C) can still go
-				 * lower if the SoC itself gets that hot. Full range pinned the prime core at
-				 * 845 MHz in the 8-core stress test (b6).
-				 */
-				map0 {
-					trip = <&skin_msm_prime>;
-					cooling-device = <&cpu7 0 10>;
-				};
+				map-c1 { trip = <&skin_c1>; cooling-device = <&cpu7 1 1>; };			/* 2841 */
+				map-c2 { trip = <&skin_c2>; cooling-device = <&cpu7 3 3>; };			/* 2649 */
+				map-c3 { trip = <&skin_c3>; cooling-device = <&cpu7 5 5>; };			/* 2457 */
+				map-c4 { trip = <&skin_c4>; cooling-device = <&cpu7 7 7>, <&cpu4 1 1>; };	/* 2265 2342 */
+				map-c5 { trip = <&skin_c5>; cooling-device = <&cpu7 7 7>, <&cpu4 2 2>; };	/* 2265 2246 */
+				map-c6 { trip = <&skin_c6>; cooling-device = <&cpu7 9 9>, <&cpu4 3 3>; };	/* 2073 2150 */
+				map-c7 { trip = <&skin_c7>; cooling-device = <&cpu7 9 9>, <&cpu4 5 5>; };	/* 2073 1958 */
+				map-c8 { trip = <&skin_c8>; cooling-device = <&cpu7 10 10>, <&cpu4 7 7>; };	/* 1977 1766 */
+				map-c9 { trip = <&skin_c9>; cooling-device = <&cpu7 11 11>, <&cpu4 8 8>; };	/* 1862 1670 */
+				map-c10 { trip = <&skin_c10>; cooling-device = <&cpu7 12 12>, <&cpu4 9 9>; };	/* 1747 1574 */
+				map-c11 { trip = <&skin_c11>; cooling-device = <&cpu7 13 13>, <&cpu4 11 11>, <&cpu0 2 2>; };	/* 1632 1382 1612 */
+				map-c12 { trip = <&skin_c12>; cooling-device = <&cpu7 16 16>, <&cpu4 14 14>, <&cpu0 4 4>, <&gpu 6 6>; };	/* 1305 1056 1420 305 */
 
-				map1 {
-					trip = <&skin_msm_big>;
-					cooling-device = <&cpu4 0 7>,
-							 <&gpu 0 3>;
-				};
-
-				/* only under very heavy sustained load: stronger limits, still above the minimum */
-				map2 {
-					trip = <&skin_msm_deep>;
-					cooling-device = <&cpu7 0 15>,
-							 <&cpu4 0 11>,
-							 <&gpu 0 5>;
-				};
+				map-g1 { trip = <&skin_g1>; cooling-device = <&gpu 1 1>; };	/* 587 */
+				map-g2 { trip = <&skin_g2>; cooling-device = <&gpu 2 2>; };	/* 525 */
+				map-g3 { trip = <&skin_g3>; cooling-device = <&gpu 3 3>; };	/* 490 */
+				map-g4 { trip = <&skin_g4>; cooling-device = <&gpu 4 4>; };	/* 441 */
+				map-g5 { trip = <&skin_g5>; cooling-device = <&gpu 5 5>; };	/* 400 */
 			};
 		};
 
