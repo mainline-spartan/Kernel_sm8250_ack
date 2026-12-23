@@ -13,6 +13,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -507,22 +508,6 @@ static void _dpu_plane_setup_pixel_ext(struct dpu_hw_scaler3_cfg *scale_cfg,
 		pixel_ext->num_ext_pxls_top[i] = h;
 		pixel_ext->num_ext_pxls_left[i] = w;
 	}
-}
-
-static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
-						    const struct msm_format *fmt)
-{
-	const struct dpu_csc_cfg *csc_ptr;
-
-	if (!MSM_FORMAT_IS_YUV(fmt))
-		return NULL;
-
-	if (BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features)
-		csc_ptr = &dpu_csc10_YUV2RGB_601L;
-	else
-		csc_ptr = &dpu_csc_YUV2RGB_601L;
-
-	return csc_ptr;
 }
 
 static void _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
@@ -1388,24 +1373,22 @@ int dpu_assign_plane_resources(struct dpu_global_state *global_state,
 
 static void dpu_plane_flush_csc(struct dpu_plane *pdpu, struct dpu_sw_pipe *pipe)
 {
-	const struct msm_format *format =
-		msm_framebuffer_format(pdpu->base.state->fb);
-	const struct dpu_csc_cfg *csc_ptr;
+	const struct drm_plane_state *state = pdpu->base.state;
+	struct dpu_csc_cfg cfg;
 
 	if (!pipe->sspp || !pipe->sspp->ops.setup_csc)
 		return;
 
-	csc_ptr = _dpu_plane_get_csc(pipe, format);
-	if (!csc_ptr)
+	if (!MSM_FORMAT_IS_YUV(msm_framebuffer_format(state->fb)))
 		return;
 
-	DPU_DEBUG_PLANE(pdpu, "using 0x%X 0x%X 0x%X...\n",
-			csc_ptr->csc_mv[0],
-			csc_ptr->csc_mv[1],
-			csc_ptr->csc_mv[2]);
+	dpu_csc_get_ycbcr2rgb(&cfg, state->color_encoding, state->color_range,
+			      pipe->sspp->cap->features & BIT(DPU_SSPP_CSC_10BIT));
 
-	pipe->sspp->ops.setup_csc(pipe->sspp, csc_ptr);
+	DPU_DEBUG_PLANE(pdpu, "color encoding %d, range %d\n",
+			state->color_encoding, state->color_range);
 
+	pipe->sspp->ops.setup_csc(pipe->sspp, &cfg);
 }
 
 /**
@@ -1831,7 +1814,7 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 	struct msm_drm_private *priv = dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
 	uint32_t supported_rotations;
-	int ret;
+	int i, ret;
 
 	pdpu = drmm_universal_plane_alloc(dev, struct dpu_plane, base,
 				0xff, &dpu_plane_funcs,
@@ -1855,6 +1838,24 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 			BIT(DRM_MODE_BLEND_PIXEL_NONE) |
 			BIT(DRM_MODE_BLEND_PREMULTI) |
 			BIT(DRM_MODE_BLEND_COVERAGE));
+
+	/* The default is the only conversion that the driver used to have */
+	for (i = 0; i < num_formats; i++) {
+		if (!drm_format_info(format_list[i])->is_yuv)
+			continue;
+
+		ret = drm_plane_create_color_properties(plane,
+				BIT(DRM_COLOR_YCBCR_BT601) |
+				BIT(DRM_COLOR_YCBCR_BT709) |
+				BIT(DRM_COLOR_YCBCR_BT2020),
+				BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+				BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+				DRM_COLOR_YCBCR_BT601,
+				DRM_COLOR_YCBCR_LIMITED_RANGE);
+		if (ret)
+			DPU_ERROR("failed to install color properties, rc = %d\n", ret);
+		break;
+	}
 
 	supported_rotations = DRM_MODE_REFLECT_MASK | DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180;
 

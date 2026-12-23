@@ -578,35 +578,77 @@ bool dpu_hw_clk_force_ctrl(struct dpu_hw_blk_reg_map *c,
 
 #define TO_S15D16(_x_)((_x_) << 7)
 
-const struct dpu_csc_cfg dpu_csc_YUV2RGB_601L = {
-	{
-		/* S15.16 format */
-		0x00012A00, 0x00000000, 0x00019880,
-		0x00012A00, 0xFFFF9B80, 0xFFFF3000,
-		0x00012A00, 0x00020480, 0x00000000,
+/*
+ * YCbCr to RGB in S15.16 format, columns Y, Cb, Cr. The hardware takes S4.9, so
+ * these are multiples of 1/512.
+ */
+static const u32 dpu_csc_ycbcr2rgb[DRM_COLOR_ENCODING_MAX][DRM_COLOR_RANGE_MAX]
+				  [DPU_CSC_MATRIX_COEFF_SIZE] = {
+	[DRM_COLOR_YCBCR_BT601] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00012a00, 0x00000000, 0x00019880,
+			0x00012a00, 0xffff9b80, 0xffff3000,
+			0x00012a00, 0x00020480, 0x00000000,
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x00010000, 0x00000000, 0x00016700,
+			0x00010000, 0xffffa800, 0xffff4900,
+			0x00010000, 0x0001c580, 0x00000000,
+		},
 	},
-	/* signed bias */
-	{ 0xfff0, 0xff80, 0xff80,},
-	{ 0x0, 0x0, 0x0,},
-	/* unsigned clamp */
-	{ 0x10, 0xeb, 0x10, 0xf0, 0x10, 0xf0,},
-	{ 0x00, 0xff, 0x00, 0xff, 0x00, 0xff,},
+	[DRM_COLOR_YCBCR_BT709] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00012a00, 0x00000000, 0x0001cb00,
+			0x00012a00, 0xffffc980, 0xffff7780,
+			0x00012a00, 0x00021d00, 0x00000000,
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x00010000, 0x00000000, 0x00019300,
+			0x00010000, 0xffffd000, 0xffff8800,
+			0x00010000, 0x0001db00, 0x00000000,
+		},
+	},
+	[DRM_COLOR_YCBCR_BT2020] = {
+		[DRM_COLOR_YCBCR_LIMITED_RANGE] = {
+			0x00012a00, 0x00000000, 0x0001ad80,
+			0x00012a00, 0xffffd000, 0xffff5980,
+			0x00012a00, 0x00022480, 0x00000000,
+		},
+		[DRM_COLOR_YCBCR_FULL_RANGE] = {
+			0x00010000, 0x00000000, 0x00017980,
+			0x00010000, 0xffffd600, 0xffff6d80,
+			0x00010000, 0x0001e180, 0x00000000,
+		},
+	},
 };
 
-const struct dpu_csc_cfg dpu_csc10_YUV2RGB_601L = {
-	{
-		/* S15.16 format */
-		0x00012A00, 0x00000000, 0x00019880,
-		0x00012A00, 0xFFFF9B80, 0xFFFF3000,
-		0x00012A00, 0x00020480, 0x00000000,
-	},
-	/* signed bias */
-	{ 0xffc0, 0xfe00, 0xfe00,},
-	{ 0x0, 0x0, 0x0,},
-	/* unsigned clamp */
-	{ 0x40, 0x3ac, 0x40, 0x3c0, 0x40, 0x3c0,},
-	{ 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff,},
-};
+/**
+ * dpu_csc_get_ycbcr2rgb - get the CSC configuration for YCbCr input
+ * @cfg: configuration to fill
+ * @encoding: YCbCr encoding of the input
+ * @range: quantization range of the input
+ * @csc10: the CSC block works with 10 bits
+ */
+void dpu_csc_get_ycbcr2rgb(struct dpu_csc_cfg *cfg, enum drm_color_encoding encoding,
+			   enum drm_color_range range, bool csc10)
+{
+	bool full = range == DRM_COLOR_YCBCR_FULL_RANGE;
+	int i, shift = csc10 ? 2 : 0;
+	u32 max = (256 << shift) - 1;
+
+	memset(cfg, 0, sizeof(*cfg));
+	memcpy(cfg->csc_mv, dpu_csc_ycbcr2rgb[encoding][range], sizeof(cfg->csc_mv));
+
+	for (i = 0; i < DPU_CSC_BIAS_SIZE; i++) {
+		/* signed bias */
+		cfg->csc_pre_bv[i] = -((i ? 128 : full ? 0 : 16) << shift) & 0xffff;
+
+		/* unsigned clamp, minimum and maximum */
+		cfg->csc_pre_lv[2 * i] = full ? 0 : 16 << shift;
+		cfg->csc_pre_lv[2 * i + 1] = full ? max : (i ? 240 : 235) << shift;
+		cfg->csc_post_lv[2 * i + 1] = max;
+	}
+}
 
 const struct dpu_csc_cfg dpu_csc10_rgb2yuv_601l = {
 	{
