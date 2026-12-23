@@ -164,6 +164,14 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 	unsigned long gpu_freq;
 	int ret = 0;
 
+	/*
+	 * The cooling device is registered before the GMU is set up. When the
+	 * device is hot at boot, the thermal core limits the frequency right
+	 * then. The limit stays with devfreq, which applies it later on.
+	 */
+	if (!gmu->nr_gpu_freqs)
+		return;
+
 	gpu_freq = dev_pm_opp_get_freq(opp);
 
 	if (gpu_freq == gmu->freq)
