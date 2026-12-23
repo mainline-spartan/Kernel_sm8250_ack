@@ -2143,3 +2143,14 @@
 
 #include "sm8250-realme-rmx3371-ov.dtsi"
 #include "sm8250-realme-rmx3371-voice.dtsi"
+
+&soc {
+	/*
+	 * The firmware refuses the warm reset through PSCI (SYSTEM_RESET2) that reboot=warm asks for.
+	 * Drop PS_HOLD instead, as Realme's kernel does.
+	 */
+	restart@c264000 {
+		compatible = "qcom,pshold";
+		reg = <0x0 0x0c264000 0x0 0x1000>;
+	};
+};
