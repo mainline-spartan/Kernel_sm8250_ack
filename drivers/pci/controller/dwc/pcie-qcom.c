@@ -1907,6 +1907,12 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	qcom_pcie_start_link(pci);
 
 	ret = dw_pcie_wait_for_link(pci);
+	/*
+	 * An endpoint that restarts together with the Root Port may need longer
+	 * than that until it looks for the link.
+	 */
+	if (ret == -ENODEV)
+		ret = dw_pcie_wait_for_link(pci);
 	if (ret)
 		return ret;
 
