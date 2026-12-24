@@ -450,10 +450,10 @@ static void sahara_send_batch(struct sahara_context *context)
 	context->tx_batch = n;
 	atomic_set(&context->tx_queued, 0);
 
-	dev_info(&context->mhi_dev->dev,
-		 "TEST image%u batch start n=%u offset=%u remaining=%u\n",
-		 context->active_image_id, n, context->read_data_offset,
-		 context->read_data_length);
+	dev_dbg(&context->mhi_dev->dev,
+		"image%u batch start n=%u offset=%u remaining=%u\n",
+		context->active_image_id, n, context->read_data_offset,
+		context->read_data_length);
 
 	for (unsigned int i = 0; i < n; ++i) {
 		if (read_data_helper(context, i, i == n - 1)) {
@@ -484,8 +484,8 @@ static void sahara_read_data(struct sahara_context *context)
 	image_id = le32_to_cpu(context->rx->read_data.image);
 	data_offset = le32_to_cpu(context->rx->read_data.offset);
 	data_len = le32_to_cpu(context->rx->read_data.length);
-	dev_info(&context->mhi_dev->dev, "TEST image%u request offset=%u length=%u\n",
-		 image_id, data_offset, data_len);
+	dev_dbg(&context->mhi_dev->dev, "image%u request offset=%u length=%u\n",
+		image_id, data_offset, data_len);
 
 	ret = sahara_find_image(context, image_id);
 	if (ret) {
@@ -533,14 +533,14 @@ static void sahara_end_of_image(struct sahara_context *context)
 
 	/* Diagnostic metadata only; do not read an incomplete response. */
 	if (context->rx_size >= SAHARA_END_OF_IMAGE_LENGTH)
-		dev_info(&context->mhi_dev->dev,
-			 "TEST EOI image=%u status=%u rx_size=%zu packet_len=%u\n",
-			 le32_to_cpu(context->rx->end_of_image.image),
-			 le32_to_cpu(context->rx->end_of_image.status),
-			 context->rx_size, le32_to_cpu(context->rx->length));
+		dev_dbg(&context->mhi_dev->dev,
+			"EOI image=%u status=%u rx_size=%zu packet_len=%u\n",
+			le32_to_cpu(context->rx->end_of_image.image),
+			le32_to_cpu(context->rx->end_of_image.status),
+			context->rx_size, le32_to_cpu(context->rx->length));
 	else
-		dev_info(&context->mhi_dev->dev,
-			 "TEST EOI truncated rx_size=%zu\n", context->rx_size);
+		dev_dbg(&context->mhi_dev->dev,
+			"EOI truncated rx_size=%zu\n", context->rx_size);
 
 	dev_dbg(&context->mhi_dev->dev,
 		"END_OF_IMAGE cmd received. length:%d image:%d status:%d\n",
@@ -571,7 +571,7 @@ static void sahara_end_of_image(struct sahara_context *context)
 
 	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
 			    SAHARA_DONE_LENGTH, MHI_EOT);
-	dev_info(&context->mhi_dev->dev, "TEST DONE queued result=%d\n", ret);
+	dev_dbg(&context->mhi_dev->dev, "DONE queued result=%d\n", ret);
 	if (ret)
 		dev_dbg(&context->mhi_dev->dev, "Unable to send done response %d\n", ret);
 }
@@ -712,13 +712,13 @@ static void sahara_processing(struct work_struct *work)
 		 */
 		if (context->rx_size >= SAHARA_DONE_RESP_LENGTH &&
 		    le32_to_cpu(context->rx->length) >= SAHARA_DONE_RESP_LENGTH)
-			dev_info(&context->mhi_dev->dev,
-				 "TEST DONE_RESP status=%u rx_size=%zu packet_len=%u\n",
-				 le32_to_cpu(context->rx->done_resp.status),
-				 context->rx_size, le32_to_cpu(context->rx->length));
+			dev_dbg(&context->mhi_dev->dev,
+				"DONE_RESP status=%u rx_size=%zu packet_len=%u\n",
+				le32_to_cpu(context->rx->done_resp.status),
+				context->rx_size, le32_to_cpu(context->rx->length));
 		else
-			dev_info(&context->mhi_dev->dev,
-				 "TEST DONE_RESP short rx_size=%zu\n", context->rx_size);
+			dev_dbg(&context->mhi_dev->dev,
+				"DONE_RESP short rx_size=%zu\n", context->rx_size);
 		break;
 	case SAHARA_RESET_RESP_CMD:
 		/* Intentional do nothing as we don't need to exit an app */
@@ -740,7 +740,7 @@ static void sahara_processing(struct work_struct *work)
 
 	ret = mhi_queue_buf(context->mhi_dev, DMA_FROM_DEVICE, context->rx,
 			    SAHARA_PACKET_MAX_SIZE, MHI_EOT);
-	dev_info(&context->mhi_dev->dev, "TEST control RX requeue result=%d\n", ret);
+	dev_dbg(&context->mhi_dev->dev, "control RX requeue result=%d\n", ret);
 	if (ret)
 		dev_err(&context->mhi_dev->dev, "Unable to requeue rx buf %d\n", ret);
 }
@@ -1021,10 +1021,10 @@ static void sahara_mhi_ul_xfer_cb(struct mhi_device *mhi_dev, struct mhi_result 
 		atomic_add(mhi_result->bytes_xferd, &context->tx_bytes);
 		if (atomic_inc_return(&context->tx_done) == context->tx_batch) {
 			context->tx_batch = 0;
-			dev_info(&mhi_dev->dev,
-				 "TEST image%u batch complete remaining=%u status=%d\n",
-				 image_id, context->read_data_length,
-				 mhi_result->transaction_status);
+			dev_dbg(&mhi_dev->dev,
+				"image%u batch complete remaining=%u status=%d\n",
+				image_id, context->read_data_length,
+				mhi_result->transaction_status);
 			dev_info(&mhi_dev->dev,
 				 "image %u batch: %u bytes queued, %u bytes completed\n",
 				 image_id, (u32)atomic_read(&context->tx_queued),
