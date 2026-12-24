@@ -66,6 +66,15 @@
 	qcom,msm-id = <QCOM_ID_SM8250 0x20001>;
 	qcom,board-id = <0x10008 0x0>, <0x0 0x0>;
 
+	battery: battery {
+		compatible = "simple-battery";
+		/* BLP887, two cells in series */
+		charge-full-design-microamp-hours = <2465000>;
+		constant-charge-current-max-microamp = <1000000>;
+		/* 4.35 V per cell. The vendor goes to 4.438 V. */
+		constant-charge-voltage-max-microvolt = <8700000>;
+	};
+
 	aliases {
 		serial0 = &uart12;
 		serial1 = &uart6;
@@ -901,7 +910,7 @@
 
 	status = "okay";
 
-	fuel-gauge@55 {
+	fuel_gauge: fuel-gauge@55 {
 		compatible = "ti,bq28z610";
 		reg = <0x55>;
 	};
@@ -1378,6 +1387,21 @@
 
 &i2c5 {
 	status = "okay";
+
+	/*
+	 * Charges the two cells in series (vendor: "mp2650-charger", probe
+	 * reads as an MP2762A). A 2:1 divider at 0x68 feeds the phone from its
+	 * system output.
+	 */
+	charger: charger@5c {
+		compatible = "mps,mp2762a";
+		reg = <0x5c>;
+		monitored-battery = <&battery>;
+		power-supplies = <&pm8150b_typec>;
+		mps,fuel-gauge = <&fuel_gauge>;
+		input-current-limit-microamp = <1500000>;
+		#cooling-cells = <2>;
+	};
 };
 
 &i2c11 {
@@ -1444,6 +1468,8 @@
 &usb_1_dwc3 {
 	/* adb needs device mode; the PM8150B Type-C role switch does not switch to device on this phone. */
 	dr_mode = "peripheral";
+	/* The charger wants to know what a PC allows */
+	usb-psy-name = "mp2762a-charger";
 };
 
 &usb_1_dwc3_hs_out {
@@ -1809,6 +1835,20 @@
 		qcom,hw-settle-time = <200>;
 		label = "conn_therm";
 	};
+
+	channel@50 {
+		reg = <ADC5_AMUX_THM4_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "usb_port_therm";
+	};
+
+	channel@55 {
+		reg = <ADC5_GPIO4_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "usb_port2_therm";
+	};
 };
 
 &pm8150b_adc_tm {
@@ -1917,6 +1957,13 @@
 				skin_g4: trip-g4 { temperature = <52000>; hysteresis = <2000>; type = "passive"; };
 				skin_g5: trip-g5 { temperature = <53000>; hysteresis = <2000>; type = "passive"; };
 
+				/* Charging makes heat as well, and it can wait */
+				skin_b1: trip-b1 { temperature = <43000>; hysteresis = <1500>; type = "passive"; };
+				skin_b2: trip-b2 { temperature = <45000>; hysteresis = <1500>; type = "passive"; };
+				skin_b3: trip-b3 { temperature = <47000>; hysteresis = <1500>; type = "passive"; };
+				skin_b4: trip-b4 { temperature = <49000>; hysteresis = <1500>; type = "passive"; };
+				skin_b5: trip-b5 { temperature = <51000>; hysteresis = <2000>; type = "passive"; };
+
 				/* only reported to Android, same numbers as thermal-rmx3371.json */
 				trip-severe { temperature = <54000>; hysteresis = <2000>; type = "hot"; };
 				trip-critical { temperature = <57000>; hysteresis = <2000>; type = "hot"; };
@@ -1943,6 +1990,13 @@
 				map-g3 { trip = <&skin_g3>; cooling-device = <&gpu 3 3>; };	/* 490 */
 				map-g4 { trip = <&skin_g4>; cooling-device = <&gpu 4 4>; };	/* 441 */
 				map-g5 { trip = <&skin_g5>; cooling-device = <&gpu 5 5>; };	/* 400 */
+
+				/* 800, 600, 400, 200 mA, then none */
+				map-b1 { trip = <&skin_b1>; cooling-device = <&charger 1 1>; };
+				map-b2 { trip = <&skin_b2>; cooling-device = <&charger 2 2>; };
+				map-b3 { trip = <&skin_b3>; cooling-device = <&charger 3 3>; };
+				map-b4 { trip = <&skin_b4>; cooling-device = <&charger 4 4>; };
+				map-b5 { trip = <&skin_b5>; cooling-device = <&charger 5 5>; };
 			};
 		};
 
