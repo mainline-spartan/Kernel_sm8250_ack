@@ -41,6 +41,8 @@
 #define MHI_FLASHLESS_LINK_TIMEOUT (HZ * 5)
 #define MHI_FLASHLESS_MAX_TRIES 12
 #define MHI_FLASHLESS_MAX_RESTARTS 5
+/* A modem that could not be started gets another chance after this time */
+#define MHI_FLASHLESS_RETRY_DELAY (HZ * 600)
 
 /* PCI VID definitions */
 #define PCI_VENDOR_ID_THALES	0x1269
@@ -1367,6 +1369,7 @@ enum mhi_pci_device_status {
 	MHI_PCI_DEV_SUSPENDED,
 	MHI_PCI_DEV_DEAD,
 	MHI_PCI_DEV_REMOVING,
+	MHI_PCI_DEV_GAVE_UP,
 };
 
 struct mhi_pci_device {
@@ -1533,8 +1536,11 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			break;
 		}
 		/*
-		 * Keep the link in M0 while the system is awake: the SDX55 may
-		 * not come back from M3 in time, and that takes the link down.
+		 * Keep the modem in M0 while the system is awake. Its firmware
+		 * calls the host with WAKE#, and only when the link is powered
+		 * off. In M3 with the link up it says nothing: data and messages
+		 * waited in there for up to 30 seconds, until the host came back
+		 * for some other reason.
 		 */
 		if (mhi_pdev->restarts) {
 			dev_info(&pdev->dev, "modem runs again (restart %u)\n",
@@ -1868,6 +1874,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	    test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
 		return;
 
+	clear_bit(MHI_PCI_DEV_GAVE_UP, &mhi_pdev->status);
 	dev_warn(&pdev->dev, "device recovery started\n");
 	mhi_pci_log_failure(mhi_pdev, "recovery_work");
 	mhi_pci_set_recovery_state(mhi_pdev, "recovering", 0);
@@ -1929,6 +1936,13 @@ failed:
 	mhi_pci_set_recovery_state(mhi_pdev, state_buf, err);
 	dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 	mhi_pci_emit_recovery_uevent(pdev, "FAILED", err);
+
+	if (mhi_pdev->flashless &&
+	    !test_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status)) {
+		set_bit(MHI_PCI_DEV_GAVE_UP, &mhi_pdev->status);
+		mod_timer(&mhi_pdev->health_check_timer,
+			  jiffies + MHI_FLASHLESS_RETRY_DELAY);
+	}
 }
 
 static void health_check(struct timer_list *t)
@@ -1937,9 +1951,18 @@ static void health_check(struct timer_list *t)
 							     health_check_timer);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
-	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-	    test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
+	if (test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
 	    test_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status))
+		return;
+
+	if (test_and_clear_bit(MHI_PCI_DEV_GAVE_UP, &mhi_pdev->status)) {
+		mhi_pdev->restarts = 0;
+		set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
+		queue_work(system_long_wq, &mhi_pdev->recovery_work);
+		return;
+	}
+
+	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
 		return;
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
@@ -2092,11 +2115,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	/*
 	 * Cellular modems must wake the host for incoming events. Enable
-	 * wakeup so PME is armed during suspend and the host bridge listens
-	 * to WAKE# while the link is powered off.
+	 * wakeup so PME is armed during suspend. The link stays up: this modem
+	 * takes it for an error when it is cut off from D0, asserts WAKE# and
+	 * restarts when the link comes back.
 	 */
-	if (info == &mhi_qcom_sdx55_flashless_info)
+	if (info == &mhi_qcom_sdx55_flashless_info) {
 		device_set_wakeup_enable(&pdev->dev, true);
+		pci_d3cold_disable(pdev);
+	}
 
 	if (info->edl_trigger)
 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
