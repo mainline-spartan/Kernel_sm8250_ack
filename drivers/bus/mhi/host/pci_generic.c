@@ -17,29 +17,30 @@
 #include <linux/vmalloc.h>
 #include <linux/sizes.h>
 #include <linux/pci.h>
-#include <linux/pcie-qcom.h>
 #include <linux/pm_runtime.h>
+#include <linux/reboot.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
 #include "internal.h"
 
-static unsigned int recovery_mode;
-module_param(recovery_mode, uint, 0644);
-MODULE_PARM_DESC(recovery_mode,
-		 "Link recovery fallback after pci_try_reset_function fails: 0=none (default), 1=extended SBR, 2=extended SBR + qcom-pcie controller reset");
-
-static unsigned int sbr_hold_ms = 100;
-module_param(sbr_hold_ms, uint, 0644);
-MODULE_PARM_DESC(sbr_hold_ms,
-		 "Reset hold duration in ms for extended SBR / controller reset (default 100)");
-
 #define MHI_PCI_DEFAULT_BAR_NUM 0
 
 #define MHI_POST_RESET_DELAY_MS 2000
 
 #define HEALTH_CHECK_PERIOD (HZ * 2)
+
+/*
+ * A modem without its own flash gets the firmware from the host at every start:
+ * SBL1 through BHI, the rest through Sahara. That takes about 8 s, and some
+ * seconds more if it hands out the RAM dump of an earlier crash first.
+ */
+#define MHI_FLASHLESS_START_TIMEOUT (HZ * 40)
+#define MHI_FLASHLESS_RDDM_TIMEOUT (HZ * 10)
+#define MHI_FLASHLESS_LINK_TIMEOUT (HZ * 5)
+#define MHI_FLASHLESS_MAX_TRIES 12
+#define MHI_FLASHLESS_MAX_RESTARTS 5
 
 /* PCI VID definitions */
 #define PCI_VENDOR_ID_THALES	0x1269
@@ -1364,6 +1365,8 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 enum mhi_pci_device_status {
 	MHI_PCI_DEV_STARTED,
 	MHI_PCI_DEV_SUSPENDED,
+	MHI_PCI_DEV_DEAD,
+	MHI_PCI_DEV_REMOVING,
 };
 
 struct mhi_pci_device {
@@ -1374,6 +1377,10 @@ struct mhi_pci_device {
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool reset_on_remove;
+	bool flashless;
+	unsigned int restarts;
+	unsigned long start_deadline;
+	struct notifier_block reboot_nb;
 	spinlock_t err_lock;
 	bool failure_logged;
 	int recovery_err;
@@ -1490,6 +1497,8 @@ static void mhi_pci_write_reg(struct mhi_controller *mhi_cntrl,
 static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 			      enum mhi_callback cb)
 {
+	struct mhi_pci_device *mhi_pdev = container_of(mhi_cntrl, struct mhi_pci_device,
+						       mhi_cntrl);
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
 
 	/* Nothing to do for now */
@@ -1514,11 +1523,24 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 				    "status_cb_rddm");
 		dev_warn(&pdev->dev, "firmware crashed, collecting RAM dump\n");
 		pm_runtime_forbid(&pdev->dev);
-		schedule_work(&container_of(mhi_cntrl, struct mhi_pci_device,
-					    mhi_cntrl)->rddm_work);
+		/* The health check restarts the modem after that */
+		mhi_pdev->start_deadline = jiffies + MHI_FLASHLESS_RDDM_TIMEOUT;
+		schedule_work(&mhi_pdev->rddm_work);
 		break;
 	case MHI_CB_EE_MISSION_MODE:
-		pm_runtime_allow(&pdev->dev);
+		if (!mhi_pdev->flashless) {
+			pm_runtime_allow(&pdev->dev);
+			break;
+		}
+		/*
+		 * Keep the link in M0 while the system is awake: the SDX55 may
+		 * not come back from M3 in time, and that takes the link down.
+		 */
+		if (mhi_pdev->restarts) {
+			dev_info(&pdev->dev, "modem runs again (restart %u)\n",
+				 mhi_pdev->restarts);
+			mhi_pci_mark_recovered(mhi_pdev);
+		}
 		break;
 	default:
 		break;
@@ -1696,60 +1718,69 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
 	pm_runtime_put(mhi_cntrl->cntrl_dev);
 }
 
-static int mhi_pci_extended_sbr(struct pci_dev *pdev, unsigned int hold_ms)
+static void mhi_pci_stop(struct mhi_pci_device *mhi_pdev)
 {
+	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+
+	if (!test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+		return;
+
+	mhi_power_down(mhi_cntrl, false);
+	/* This copies the RAM dump from the buffers that are freed next */
+	cancel_work_sync(&mhi_pdev->rddm_work);
+	mhi_unprepare_after_power_down(mhi_cntrl);
+}
+
+/*
+ * The PCI core resets the Root Port when the link goes down, and holds the
+ * device lock meanwhile. Wait until it is done and the device answers again.
+ */
+static bool mhi_pci_wait_for_link(struct mhi_pci_device *mhi_pdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
+	unsigned long end = jiffies + MHI_FLASHLESS_LINK_TIMEOUT;
+	bool alive = false;
+
+	while (!test_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status)) {
+		if (!pci_channel_offline(pdev) && pci_dev_trylock(pdev)) {
+			alive = mhi_pci_is_alive(&mhi_pdev->mhi_cntrl);
+			pci_dev_unlock(pdev);
+		}
+		if (alive || time_after(jiffies, end))
+			break;
+		msleep(50);
+	}
+
+	return alive;
+}
+
+/* The PCI core didn't notice that the link is down, or it has given up */
+static int mhi_pci_reset_link(struct mhi_pci_device *mhi_pdev)
+{
+	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
 	struct pci_dev *bridge = pci_upstream_bridge(pdev);
-	unsigned long deadline;
-	u16 ctrl, lnksta = 0, vendor = 0;
-	int err = -ENOTTY;
+	int err = 0;
 
 	if (!bridge)
 		return -ENODEV;
 
-	hold_ms = clamp(hold_ms, 10U, 5000U);
+	/*
+	 * Same order as in the PCI core. Never wait for these locks: the core
+	 * may still be busy with the link, and at shutdown it waits for us.
+	 */
+	if (!pci_dev_trylock(bridge))
+		return -EAGAIN;
+	if (!pci_dev_trylock(pdev)) {
+		pci_dev_unlock(bridge);
+		return -EAGAIN;
+	}
 
-	pci_dev_lock(bridge);
-	pci_dev_lock(pdev);
-
-	if (pci_is_enabled(pdev))
-		pci_disable_device(pdev);
-
-	dev_warn(&pdev->dev,
-		 "attempting extended secondary bus reset (hold=%u ms)\n",
-		 hold_ms);
-
-	pci_cfg_access_lock(bridge);
-	pci_read_config_word(bridge, PCI_BRIDGE_CONTROL, &ctrl);
-	ctrl |= PCI_BRIDGE_CTL_BUS_RESET;
-	pci_write_config_word(bridge, PCI_BRIDGE_CONTROL, ctrl);
-
-	msleep(hold_ms);
-
-	ctrl &= ~PCI_BRIDGE_CTL_BUS_RESET;
-	pci_write_config_word(bridge, PCI_BRIDGE_CONTROL, ctrl);
-	pci_cfg_access_unlock(bridge);
-
-	/* Allow Trhfa (100 ms minimum) before polling for link/config readiness */
-	msleep(100);
-
-	deadline = jiffies + msecs_to_jiffies(1000);
-	do {
-		pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &lnksta);
-		if (lnksta & PCI_EXP_LNKSTA_DLLLA) {
-			if (!pci_read_config_word(pci_physfn(pdev),
-						  PCI_VENDOR_ID, &vendor) &&
-			    vendor != (u16)~0 && vendor != 0) {
-				err = 0;
-				break;
-			}
-		}
-		msleep(20);
-	} while (time_before(jiffies, deadline));
-
-	if (err)
-		dev_err(&pdev->dev,
-			"extended SBR failed: lnksta=0x%04x vendor=0x%04x\n",
-			lnksta, vendor);
+	/* The core never leaves a permanent failure, but this modem is soldered in */
+	pdev->error_state = pci_channel_io_normal;
+	if (!mhi_pci_is_alive(&mhi_pdev->mhi_cntrl)) {
+		dev_warn(&pdev->dev, "link is still down, resetting it\n");
+		err = pci_bridge_secondary_bus_reset(bridge);
+	}
 
 	pci_dev_unlock(pdev);
 	pci_dev_unlock(bridge);
@@ -1757,43 +1788,69 @@ static int mhi_pci_extended_sbr(struct pci_dev *pdev, unsigned int hold_ms)
 	return err;
 }
 
-static int mhi_pci_reinit_after_reset(struct mhi_pci_device *mhi_pdev)
+/*
+ * Start the modem again, from its boot ROM, as .probe does. Don't wait for it
+ * to come up: after a crash it resets itself a second time, once it has handed
+ * out its RAM, and the PCI core must be able to handle that. The health check
+ * notices when it doesn't get to mission mode.
+ */
+static int mhi_pci_restart_flashless(struct mhi_pci_device *mhi_pdev)
 {
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
-	int err;
+	int err = -EIO;
+	int i;
 
-	pci_load_saved_state(pdev, mhi_pdev->pci_state);
-	pci_restore_state(pdev);
+	/* It fails again and again, so leave it alone */
+	if (mhi_pdev->restarts >= MHI_FLASHLESS_MAX_RESTARTS)
+		return -ELOOP;
+	mhi_pdev->restarts++;
 
-	err = pci_enable_device(pdev);
-	if (err) {
-		dev_err(&pdev->dev, "failed to re-enable PCI device: %d\n", err);
-		return err;
+	/* No system suspend until the modem runs again */
+	pm_wakeup_event(&pdev->dev, jiffies_to_msecs(2 * MHI_FLASHLESS_START_TIMEOUT));
+
+	for (i = 0; i < MHI_FLASHLESS_MAX_TRIES; i++) {
+		if (test_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status))
+			return -ENODEV;
+
+		if (!mhi_pci_wait_for_link(mhi_pdev)) {
+			err = mhi_pci_reset_link(mhi_pdev);
+			if (err)
+				continue;
+		}
+
+		pci_set_power_state(pdev, PCI_D0);
+		pci_load_saved_state(pdev, mhi_pdev->pci_state);
+		pci_restore_state(pdev);
+
+		err = mhi_prepare_for_power_up(mhi_cntrl);
+		if (!err) {
+			mhi_pdev->start_deadline = jiffies + MHI_FLASHLESS_START_TIMEOUT;
+			/* From here on .error_detected may stop it again */
+			set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+			if (MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl)))
+				err = mhi_async_power_up(mhi_cntrl);
+			else
+				err = -EBUSY;
+			if (!err) {
+				mod_timer(&mhi_pdev->health_check_timer,
+					  jiffies + HEALTH_CHECK_PERIOD);
+				return 0;
+			}
+			if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+				mhi_unprepare_after_power_down(mhi_cntrl);
+		}
+
+		/* Not reset yet, so do it now. The link goes down with it. */
+		if (mhi_pci_is_alive(mhi_cntrl)) {
+			dev_warn(&pdev->dev, "modem is not in its boot ROM (%d), resetting it\n",
+				 err);
+			mhi_soc_reset(mhi_cntrl);
+			msleep(MHI_POST_RESET_DELAY_MS);
+		}
 	}
-	pci_set_master(pdev);
 
-	if (!mhi_pci_is_alive(mhi_cntrl)) {
-		dev_err(&pdev->dev, "device still unresponsive after link reset\n");
-		return -ENODEV;
-	}
-
-	err = mhi_prepare_for_power_up(mhi_cntrl);
-	if (err)
-		return err;
-
-	err = mhi_sync_power_up(mhi_cntrl);
-	if (err) {
-		mhi_unprepare_after_power_down(mhi_cntrl);
-		return err;
-	}
-
-	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
-	if (!pdev->is_virtfn)
-		mod_timer(&mhi_pdev->health_check_timer,
-			  jiffies + HEALTH_CHECK_PERIOD);
-
-	return 0;
+	return err;
 }
 
 static void mhi_pci_recovery_work(struct work_struct *work)
@@ -1802,7 +1859,14 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 						       recovery_work);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+	char state_buf[32];
 	int err;
+
+	/* .resume may ask for a restart that has been done already */
+	if (mhi_pdev->flashless &&
+	    !test_and_clear_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status) &&
+	    test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
+		return;
 
 	dev_warn(&pdev->dev, "device recovery started\n");
 	mhi_pci_log_failure(mhi_pdev, "recovery_work");
@@ -1814,9 +1878,13 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 	pm_runtime_forbid(&pdev->dev);
 
 	/* Clean up MHI state */
-	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
-		mhi_power_down(mhi_cntrl, false);
-		mhi_unprepare_after_power_down(mhi_cntrl);
+	mhi_pci_stop(mhi_pdev);
+
+	if (mhi_pdev->flashless) {
+		err = mhi_pci_restart_flashless(mhi_pdev);
+		if (err)
+			goto failed;
+		return;
 	}
 
 	pci_set_power_state(pdev, PCI_D0);
@@ -1856,43 +1924,10 @@ err_try_reset:
 	if (!err)
 		err = -EIO;
 
-	if (recovery_mode >= 1) {
-		int sbr_err = mhi_pci_extended_sbr(pdev, sbr_hold_ms);
-
-		if (!sbr_err) {
-			sbr_err = mhi_pci_reinit_after_reset(mhi_pdev);
-			if (!sbr_err) {
-				dev_info(&pdev->dev,
-					 "Recovery completed via extended SBR\n");
-				mhi_pci_mark_recovered(mhi_pdev);
-				return;
-			}
-		}
-		err = sbr_err;
-	}
-
-	if (recovery_mode >= 2) {
-		int ctrl_err = qcom_pcie_controller_reset(pdev, sbr_hold_ms);
-
-		if (!ctrl_err) {
-			ctrl_err = mhi_pci_reinit_after_reset(mhi_pdev);
-			if (!ctrl_err) {
-				dev_info(&pdev->dev,
-					 "Recovery completed via qcom-pcie controller reset\n");
-				mhi_pci_mark_recovered(mhi_pdev);
-				return;
-			}
-		}
-		err = ctrl_err;
-	}
-
-	{
-		char state_buf[32];
-
-		snprintf(state_buf, sizeof(state_buf), "failed:%d", err);
-		mhi_pci_set_recovery_state(mhi_pdev, state_buf, err);
-	}
-	dev_err(&pdev->dev, "Recovery failed: %d (mode=%u)\n", err, recovery_mode);
+failed:
+	snprintf(state_buf, sizeof(state_buf), "failed:%d", err);
+	mhi_pci_set_recovery_state(mhi_pdev, state_buf, err);
+	dev_err(&pdev->dev, "Recovery failed: %d\n", err);
 	mhi_pci_emit_recovery_uevent(pdev, "FAILED", err);
 }
 
@@ -1903,14 +1938,28 @@ static void health_check(struct timer_list *t)
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
+	    test_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status) ||
+	    test_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status))
 		return;
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
 		mhi_pci_log_failure(mhi_pdev, "health_check_linkdown");
+		set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
 		queue_work(system_long_wq, &mhi_pdev->recovery_work);
 		return;
+	}
+
+	if (mhi_pdev->flashless && time_after(jiffies, mhi_pdev->start_deadline)) {
+		if (!MHI_IN_MISSION_MODE(mhi_cntrl->ee)) {
+			dev_err(mhi_cntrl->cntrl_dev, "Modem doesn't run\n");
+			mhi_pci_log_failure(mhi_pdev, "health_check_not_running");
+			set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
+			queue_work(system_long_wq, &mhi_pdev->recovery_work);
+			return;
+		}
+		/* It has been running for a while, so the next failure is a new one */
+		mhi_pdev->restarts = 0;
 	}
 
 	/* reschedule in two seconds */
@@ -1949,6 +1998,18 @@ err_get_chdb:
 	mhi_device_put(mhi_cntrl->mhi_dev);
 
 	return ret;
+}
+
+static int mhi_pci_reboot(struct notifier_block *nb, unsigned long action,
+			  void *data)
+{
+	struct mhi_pci_device *mhi_pdev = container_of(nb, struct mhi_pci_device,
+						       reboot_nb);
+
+	/* The modem is asked to shut down next, so don't start it again */
+	set_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status);
+
+	return NOTIFY_DONE;
 }
 
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -2006,6 +2067,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(dma_data_width);
 	mhi_cntrl->fw_image = info->fw;
 	if (info == &mhi_qcom_sdx55_flashless_info) {
+		mhi_pdev->flashless = true;
 		/*
 		 * RDDM is collected through a BHIe table of 512 KiB segments.
 		 * The size is the amount of modem RAM the dump may take, the
@@ -2055,6 +2117,15 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	pci_set_drvdata(pdev, mhi_pdev);
 
+	if (mhi_pdev->flashless) {
+		mhi_pdev->reboot_nb.notifier_call = mhi_pci_reboot;
+		/* Before the driver that shuts the modem down */
+		mhi_pdev->reboot_nb.priority = 1;
+		err = devm_register_reboot_notifier(&pdev->dev, &mhi_pdev->reboot_nb);
+		if (err)
+			return err;
+	}
+
 	/* Have stored pci confspace at hand for restore in sudden PCI error.
 	 * cache the state locally and discard the PCI core one.
 	 */
@@ -2079,6 +2150,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_unprepare;
 	}
 
+	mhi_pdev->start_deadline = jiffies + MHI_FLASHLESS_START_TIMEOUT;
 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
 
 	/* start health check */
@@ -2111,6 +2183,8 @@ static void mhi_pci_remove(struct pci_dev *pdev)
 	pm_runtime_forbid(&pdev->dev);
 	pci_disable_sriov(pdev);
 
+	set_bit(MHI_PCI_DEV_REMOVING, &mhi_pdev->status);
+	cancel_work_sync(&mhi_pdev->recovery_work);
 	if (!pdev->is_virtfn)
 		timer_delete_sync(&mhi_pdev->health_check_timer);
 	cancel_work_sync(&mhi_pdev->recovery_work);
@@ -2203,17 +2277,38 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 	dev_err(&pdev->dev, "PCI error detected, state = %u\n", state);
 	mhi_pci_log_failure(mhi_pdev, "pci_error_detected");
 
-	if (state == pci_channel_io_perm_failure)
+	if (state == pci_channel_io_perm_failure) {
+		/*
+		 * Nobody can replace this modem, so don't give it up. It may even
+		 * be fine: the loss of a link can be reported twice, and the second
+		 * reset fails because the link is up again.
+		 */
+		if (mhi_pdev->flashless) {
+			pdev->error_state = pci_channel_io_normal;
+			if (!mhi_pci_is_alive(mhi_cntrl))
+				set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
+			queue_work(system_long_wq, &mhi_pdev->recovery_work);
+		}
 		return PCI_ERS_RESULT_DISCONNECT;
+	}
+
+	/*
+	 * The Root Port of the Qualcomm host can only be reset while the link is
+	 * down, and that is reported separately, as frozen.
+	 */
+	if (mhi_pdev->flashless && state == pci_channel_io_normal)
+		return PCI_ERS_RESULT_RECOVERED;
 
 	/* Clean up MHI state */
-	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
-		mhi_power_down(mhi_cntrl, false);
-		mhi_unprepare_after_power_down(mhi_cntrl);
-	} else {
+	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
 		/* Nothing to do */
 		return PCI_ERS_RESULT_RECOVERED;
 	}
+	mhi_pci_stop(mhi_pdev);
+
+	/* The recovery restores all of the config space */
+	if (mhi_pdev->flashless)
+		return PCI_ERS_RESULT_NEED_RESET;
 
 	pci_disable_device(pdev);
 
@@ -2222,6 +2317,11 @@ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t mhi_pci_slot_reset(struct pci_dev *pdev)
 {
+	struct mhi_pci_device *mhi_pdev = pci_get_drvdata(pdev);
+
+	if (mhi_pdev->flashless)
+		return PCI_ERS_RESULT_RECOVERED;
+
 	if (pci_enable_device(pdev)) {
 		dev_err(&pdev->dev, "Cannot re-enable PCI device after reset.\n");
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -2301,8 +2401,14 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	pci_wake_from_d3(pdev, false);
 
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
-			mhi_cntrl->ee != MHI_EE_AMSS)
+			mhi_cntrl->ee != MHI_EE_AMSS) {
+		/* Suspend has stopped the recovery and the health check */
+		if (mhi_pdev->flashless) {
+			set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
+			queue_work(system_long_wq, &mhi_pdev->recovery_work);
+		}
 		return 0; /* Nothing to do at MHI level */
+	}
 
 	/* Exit M3, transition to M0 state */
 	err = mhi_pm_resume(mhi_cntrl);
@@ -2327,6 +2433,7 @@ err_recovery:
 	 * procedure, trigger the recovery asynchronously to prevent system
 	 * suspend exit delaying.
 	 */
+	set_bit(MHI_PCI_DEV_DEAD, &mhi_pdev->status);
 	queue_work(system_long_wq, &mhi_pdev->recovery_work);
 	pm_runtime_mark_last_busy(dev);
 
