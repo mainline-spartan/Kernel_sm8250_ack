@@ -695,6 +695,17 @@ config CHARGER_MAX8998
 	  Say Y to enable support for the battery charger control sysfs and
 	  platform data of MAX8998/LP3974 PMICs.
 
+config CHARGER_MP2762A
+	tristate "Monolithic power system MP2762A battery charger"
+	depends on I2C && THERMAL
+	depends on IIO || !IIO
+	select REGMAP_I2C
+	help
+	  Say Y here for the MP2762A, a buck-boost charger for two lithium cells
+	  in series. The driver sets the input limit by what the USB source
+	  allows and the charge current by the temperature of the battery, and
+	  it is a cooling device for the thermal framework.
+
 config CHARGER_MP2629
 	tristate "Monolithic power system MP2629 Battery charger"
 	depends on MFD_MP2629
