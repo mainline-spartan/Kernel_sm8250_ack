@@ -1006,6 +1006,13 @@
 	/* Restarts the SDX55 before the link is trained (qcom-ext-mdm-pon) */
 	vddpe-3v3-supply = <&sdx55_pon>;
 
+	/*
+	 * The modem keeps this link awake all the time. At 2.5 GT/s the phone
+	 * needs 445 mW at rest instead of 500, and two lanes still carry more
+	 * than the modem gets from any network.
+	 */
+	max-link-speed = <1>;
+
 	status = "okay";
 
 	pcie@0 {
