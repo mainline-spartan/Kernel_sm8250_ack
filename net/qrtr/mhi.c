@@ -6,6 +6,7 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
+#include <linux/wait.h>
 #include <net/sock.h>
 
 #include "qrtr.h"
@@ -15,7 +16,11 @@ struct qrtr_mhi_dev {
 	struct mhi_device *mhi_dev;
 	struct device *dev;
 	bool unprepared;
+	wait_queue_head_t tx_space;
 };
+
+/* The device takes messages off the ring within some 100 us */
+#define QRTR_MHI_TX_TIMEOUT	HZ
 
 /* From MHI to QRTR */
 static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
@@ -49,17 +54,22 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
 static void qcom_mhi_qrtr_ul_callback(struct mhi_device *mhi_dev,
 				      struct mhi_result *mhi_res)
 {
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
 	struct sk_buff *skb = mhi_res->buf_addr;
 
 	if (skb->sk)
 		sock_put(skb->sk);
 	consume_skb(skb);
+
+	if (qdev)
+		wake_up(&qdev->tx_space);
 }
 
 /* Send data over MHI */
 static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 {
 	struct qrtr_mhi_dev *qdev = container_of(ep, struct qrtr_mhi_dev, ep);
+	long left = QRTR_MHI_TX_TIMEOUT;
 	int rc;
 
 	if (skb->sk)
@@ -69,8 +79,21 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 	if (rc)
 		goto free_skb;
 
-	rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
-			   MHI_EOT);
+	/*
+	 * A few messages at once fill the ring. Wait for the device instead of
+	 * dropping the message: nobody repeats a lost QRTR_TYPE_RESUME_TX, and
+	 * without it the remote side never sends to that port again.
+	 */
+	do {
+		rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
+				   MHI_EOT);
+		if (rc != -EAGAIN || !left)
+			break;
+		left = wait_event_timeout(qdev->tx_space,
+					  !mhi_queue_is_full(qdev->mhi_dev,
+							     DMA_TO_DEVICE),
+					  left);
+	} while (true);
 	if (rc)
 		goto free_skb;
 
@@ -121,6 +144,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
 	qdev->dev = &mhi_dev->dev;
 	qdev->ep.xmit = qcom_mhi_qrtr_send;
 
+	init_waitqueue_head(&qdev->tx_space);
 	dev_set_drvdata(&mhi_dev->dev, qdev);
 
 	/* start channels */
