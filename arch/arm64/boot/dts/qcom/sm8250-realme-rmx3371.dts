@@ -391,7 +391,7 @@
 			regulator-name = "vreg_s5a_1p9";
 			regulator-min-microvolt = <1904000>;
 			regulator-max-microvolt = <1904000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		/* vendor 0.6-1.128 V; QCA6390 aon asks 0.95 V (next step) */
@@ -399,7 +399,7 @@
 			regulator-name = "vreg_s6a_0p95";
 			regulator-min-microvolt = <952000>;
 			regulator-max-microvolt = <952000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vreg_l2a_3p1: ldo2 {
@@ -522,7 +522,7 @@
 			regulator-name = "vreg_s8c_1p35";
 			regulator-min-microvolt = <1352000>;
 			regulator-max-microvolt = <1352000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		vreg_bob: bob {
