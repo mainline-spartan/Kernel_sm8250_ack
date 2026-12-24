@@ -1947,8 +1947,9 @@
 				skin_c8: trip-c8 { temperature = <51000>; hysteresis = <1500>; type = "passive"; };
 				skin_c9: trip-c9 { temperature = <52000>; hysteresis = <1500>; type = "passive"; };
 				skin_c10: trip-c10 { temperature = <53000>; hysteresis = <1500>; type = "passive"; };
-				skin_c11: trip-c11 { temperature = <55000>; hysteresis = <2000>; type = "passive"; };
-				skin_c12: trip-c12 { temperature = <58000>; hysteresis = <3000>; type = "passive"; };
+				skin_c11: trip-c11 { temperature = <54000>; hysteresis = <1500>; type = "passive"; };
+				skin_c12: trip-c12 { temperature = <55000>; hysteresis = <1500>; type = "passive"; };
+				skin_c13: trip-c13 { temperature = <56500>; hysteresis = <2000>; type = "passive"; };
 
 				/* GPU steps change the heat more than one CPU step: more hysteresis */
 				skin_g1: trip-g1 { temperature = <47000>; hysteresis = <4000>; type = "passive"; };
@@ -1983,7 +1984,8 @@
 				map-c9 { trip = <&skin_c9>; cooling-device = <&cpu7 11 11>, <&cpu4 8 8>; };	/* 1862 1670 */
 				map-c10 { trip = <&skin_c10>; cooling-device = <&cpu7 12 12>, <&cpu4 9 9>; };	/* 1747 1574 */
 				map-c11 { trip = <&skin_c11>; cooling-device = <&cpu7 13 13>, <&cpu4 11 11>, <&cpu0 2 2>; };	/* 1632 1382 1612 */
-				map-c12 { trip = <&skin_c12>; cooling-device = <&cpu7 16 16>, <&cpu4 14 14>, <&cpu0 4 4>, <&gpu 6 6>; };	/* 1305 1056 1420 305 */
+				map-c12 { trip = <&skin_c12>; cooling-device = <&cpu7 15 15>, <&cpu4 12 12>, <&cpu0 3 3>, <&gpu 6 6>; };	/* 1401 1286 1516 305 */
+				map-c13 { trip = <&skin_c13>; cooling-device = <&cpu7 16 16>, <&cpu4 14 14>, <&cpu0 4 4>, <&gpu 6 6>; };	/* 1305 1056 1420 305 */
 
 				map-g1 { trip = <&skin_g1>; cooling-device = <&gpu 1 1>; };	/* 587 */
 				map-g2 { trip = <&skin_g2>; cooling-device = <&gpu 2 2>; };	/* 525 */
