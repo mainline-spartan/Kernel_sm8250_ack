@@ -309,13 +309,24 @@ static u8 *ath11k_dp_rxdesc_mpdu_start_addr2(struct ath11k_base *ab,
 static void ath11k_dp_service_mon_ring(struct timer_list *t)
 {
 	struct ath11k_base *ab = timer_container_of(ab, t, mon_reap_timer);
-	int i;
+	unsigned int interval = ATH11K_MON_TIMER_INTERVAL_IDLE;
+	struct ath11k *ar;
+	int i, bufs;
 
-	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++)
-		ath11k_dp_rx_process_mon_rings(ab, i, NULL, DP_MON_SERVICE_BUDGET);
+	/*
+	 * A timer that fires every few milliseconds keeps the CPUs of an idle
+	 * system out of their deeper idle states.
+	 */
+	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+		ar = ath11k_ab_to_ar(ab, i);
+		bufs = ath11k_dp_rx_process_mon_rings(ab, i, NULL,
+						      DP_MON_SERVICE_BUDGET);
+		if (bufs >= ATH11K_MON_TIMER_BUSY_BUFS ||
+		    test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags))
+			interval = ATH11K_MON_TIMER_INTERVAL;
+	}
 
-	mod_timer(&ab->mon_reap_timer, jiffies +
-		  msecs_to_jiffies(ATH11K_MON_TIMER_INTERVAL));
+	mod_timer(&ab->mon_reap_timer, jiffies + msecs_to_jiffies(interval));
 }
 
 static int ath11k_dp_purge_mon_ring(struct ath11k_base *ab)

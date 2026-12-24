@@ -64,6 +64,12 @@ extern bool ath11k_ftm_mode;
 #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
 
 #define ATH11K_MON_TIMER_INTERVAL  10
+/*
+ * One entry of the status ring per received PPDU, 1024 entries: that is enough
+ * for much longer than this, even at full speed.
+ */
+#define ATH11K_MON_TIMER_INTERVAL_IDLE  100
+#define ATH11K_MON_TIMER_BUSY_BUFS  32
 #define ATH11K_RESET_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RESET_MAX_FAIL_COUNT_FIRST 3
 #define ATH11K_RESET_MAX_FAIL_COUNT_FINAL 5
