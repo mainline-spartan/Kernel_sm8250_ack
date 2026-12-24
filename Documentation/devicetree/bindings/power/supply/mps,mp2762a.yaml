@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/mps,mp2762a.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MPS MP2762A buck-boost charger for two cells in series
+
+maintainers:
+  - bibindasb <bibindasappu1@gmail.com>
+
+allOf:
+  - $ref: power-supply.yaml#
+  - $ref: /schemas/thermal/thermal-cooling-devices.yaml#
+
+properties:
+  compatible:
+    const: mps,mp2762a
+
+  reg:
+    maxItems: 1
+
+  monitored-battery:
+    description:
+      The battery. constant-charge-current-max-microamp and
+      constant-charge-voltage-max-microvolt, the voltage of the whole pack,
+      are needed.
+
+  power-supplies:
+    description: The USB Type-C port that the input is connected to.
+
+  mps,fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The fuel gauge that measures the temperature of the battery.
+
+  input-current-limit-microamp:
+    description: The most the board may draw from the USB port.
+    minimum: 500000
+    maximum: 2000000
+    default: 1500000
+
+  io-channels:
+    maxItems: 1
+
+  io-channel-names:
+    const: port-temp
+
+  '#cooling-cells':
+    const: 2
+
+required:
+  - compatible
+  - reg
+  - monitored-battery
+  - power-supplies
+  - mps,fuel-gauge
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charger@5c {
+            compatible = "mps,mp2762a";
+            reg = <0x5c>;
+            monitored-battery = <&battery>;
+            power-supplies = <&typec>;
+            mps,fuel-gauge = <&fuel_gauge>;
+            input-current-limit-microamp = <1500000>;
+            #cooling-cells = <2>;
+        };
+    };
