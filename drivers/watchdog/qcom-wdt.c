@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/watchdog.h>
 
 enum wdt_reg {
@@ -22,6 +23,9 @@ enum wdt_reg {
 };
 
 #define QCOM_WDT_ENABLE		BIT(0)
+
+/* The time that the firmware has to reset the system, in seconds */
+#define QCOM_WDT_RESTART_TIME	10
 
 static const u32 reg_offset_data_apcs_tmr[] = {
 	[WDT_RST] = 0x38,
@@ -142,6 +146,24 @@ static int qcom_wdt_restart(struct watchdog_device *wdd, unsigned long action,
 
 	mdelay(150);
 	return 0;
+}
+
+/*
+ * The restart handlers that come next hand over to the firmware, which doesn't
+ * return. Let the watchdog reset the system in case it gets stuck there.
+ */
+static int qcom_wdt_guard_restart(struct sys_off_data *data)
+{
+	struct qcom_wdt *wdt = data->cb_data;
+	u32 timeout = min(wdt->wdd.max_timeout, QCOM_WDT_RESTART_TIME) * wdt->rate;
+
+	writel(0, wdt_addr(wdt, WDT_EN));
+	writel(1, wdt_addr(wdt, WDT_RST));
+	writel(timeout, wdt_addr(wdt, WDT_BARK_TIME));
+	writel(timeout, wdt_addr(wdt, WDT_BITE_TIME));
+	writel(QCOM_WDT_ENABLE, wdt_addr(wdt, WDT_EN));
+
+	return NOTIFY_DONE;
 }
 
 static int qcom_wdt_is_running(struct watchdog_device *wdd)
@@ -355,7 +377,11 @@ static int qcom_wdt_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, wdt);
-	return 0;
+
+	/* Before PSCI, which has a priority of 129 */
+	return devm_register_sys_off_handler(dev, SYS_OFF_MODE_RESTART,
+					     SYS_OFF_PRIO_HIGH,
+					     qcom_wdt_guard_restart, wdt);
 }
 
 static int __maybe_unused qcom_wdt_suspend(struct device *dev)
