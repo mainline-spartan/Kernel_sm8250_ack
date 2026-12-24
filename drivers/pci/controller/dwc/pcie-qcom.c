@@ -25,7 +25,6 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
-#include <linux/pcie-qcom.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
@@ -313,7 +312,6 @@ struct qcom_pcie {
 	int wake_irq;
 	bool wake_armed;
 	bool wake_link_up;
-	struct mutex reset_lock;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -2295,7 +2293,6 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	}
 
 	INIT_LIST_HEAD(&pcie->ports);
-	mutex_init(&pcie->reset_lock);
 
 	pci->dev = dev;
 	pci->ops = &dw_pcie_ops;
@@ -2659,114 +2656,5 @@ static struct platform_driver qcom_pcie_driver = {
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
-
-/**
- * qcom_pcie_controller_reset - Reset a Qualcomm PCIe controller and retrain link
- * @pdev: Endpoint PCI device downstream of the controller
- * @hold_ms: Duration in milliseconds to hold PERST# and controller reset
- *
- * Performs a controller-level reset (PERST#, PHY off, BCR/clocks reset, PHY on,
- * Root Complex + ATU + MSI + SMMU SID re-init, LTSSM start, and link wait)
- * while keeping clocks and Root Complex registers valid on return.
- *
- * Return: 0 on successful link retrain, or negative errno on failure.
- */
-int qcom_pcie_controller_reset(struct pci_dev *pdev, unsigned int hold_ms)
-{
-	struct pci_host_bridge *host_bridge;
-	struct pci_dev *bridge;
-	struct qcom_pcie *pcie;
-	struct dw_pcie *pci;
-	int ret;
-
-	if (!pdev || !pdev->bus)
-		return -ENODEV;
-
-	host_bridge = pci_find_host_bridge(pdev->bus);
-	if (!host_bridge || !host_bridge->dev.parent ||
-	    host_bridge->dev.parent->driver != &qcom_pcie_driver.driver)
-		return -ENODEV;
-
-	pcie = dev_get_drvdata(host_bridge->dev.parent);
-	if (!pcie || !pcie->pci || pcie->cfg->firmware_managed)
-		return -ENODEV;
-
-	bridge = pci_upstream_bridge(pdev);
-	if (!bridge)
-		return -ENODEV;
-
-	pci = pcie->pci;
-	hold_ms = clamp(hold_ms, (unsigned int)PCIE_T_PVPERL_MS, 5000U);
-
-	mutex_lock(&pcie->reset_lock);
-
-	dev_warn(pci->dev, "controller-level PCIe reset started (hold=%u ms)\n",
-		 hold_ms);
-
-	pci_save_state(bridge);
-
-	qcom_pcie_perst_assert(pcie);
-	dw_pcie_stop_link(pci);
-	qcom_pcie_phy_power_off(pcie);
-	if (pcie->cfg->ops->deinit)
-		pcie->cfg->ops->deinit(pcie);
-
-	msleep(hold_ms);
-
-	if (pcie->use_pm_opp)
-		qcom_pcie_set_max_opp(pci->dev);
-
-	ret = pcie->cfg->ops->init(pcie);
-	if (ret) {
-		dev_err(pci->dev, "controller reset init failed: %d\n", ret);
-		goto out_unlock;
-	}
-
-	ret = qcom_pcie_phy_power_on(pcie);
-	if (ret) {
-		dev_err(pci->dev, "controller reset phy power on failed: %d\n",
-			ret);
-		goto out_unlock;
-	}
-
-	ret = qcom_pcie_post_phy_init(pcie);
-	if (ret) {
-		dev_err(pci->dev, "controller reset post-phy init failed: %d\n",
-			ret);
-		goto out_unlock;
-	}
-
-	ret = dw_pcie_setup_rc(&pci->pp);
-	if (ret) {
-		dev_err(pci->dev, "controller reset setup_rc failed: %d\n", ret);
-		goto out_restore_bridge;
-	}
-
-	ret = dw_pcie_start_link(pci);
-	if (ret) {
-		dev_err(pci->dev, "controller reset start_link failed: %d\n",
-			ret);
-		goto out_restore_bridge;
-	}
-
-	ret = dw_pcie_wait_for_link(pci);
-	if (ret) {
-		dev_err(pci->dev, "controller reset link did not come up: %d\n",
-			ret);
-		goto out_restore_bridge;
-	}
-
-	qcom_pcie_host_post_init(&pci->pp);
-	qcom_pcie_icc_opp_update(pcie);
-
-	dev_info(pci->dev, "controller-level PCIe reset link up\n");
-
-out_restore_bridge:
-	pci_restore_state(bridge);
-out_unlock:
-	mutex_unlock(&pcie->reset_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(qcom_pcie_controller_reset);
 
 builtin_platform_driver(qcom_pcie_driver);
