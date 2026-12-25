@@ -1846,7 +1846,35 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
+					struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t val)
+{
+	if (property != to_dpu_crtc(crtc)->panel_hbm_property)
+		return -EINVAL;
+
+	to_dpu_crtc_state(state)->panel_hbm = val;
+
+	return 0;
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
+					const struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t *val)
+{
+	if (property != to_dpu_crtc(crtc)->panel_hbm_property)
+		return -EINVAL;
+
+	*val = to_dpu_crtc_state(state)->panel_hbm;
+
+	return 0;
+}
+
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
 	.reset = dpu_crtc_reset,
@@ -1928,6 +1956,12 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 			drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
 		}
 	}
+
+	dpu_crtc->panel_hbm_property =
+		drm_property_create_bool(dev, 0, "panel_hbm");
+	if (!dpu_crtc->panel_hbm_property)
+		return ERR_PTR(-ENOMEM);
+	drm_object_attach_property(&crtc->base, dpu_crtc->panel_hbm_property, 0);
 
 	/* save user friendly CRTC name for later */
 	snprintf(dpu_crtc->name, DPU_CRTC_NAME_SIZE, "crtc%u", crtc->base.id);

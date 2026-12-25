@@ -123,6 +123,7 @@ struct dpu_crtc_frame_event {
 /**
  * struct dpu_crtc - virtualized CRTC data structure
  * @base          : Base drm crtc structure
+ * @panel_hbm_property: wants the high brightness mode of the panel, see msm_panel_hbm.c
  * @name          : ASCII description of this crtc
  * @event         : Pointer to last received drm vblank event. If there is a
  *                  pending vblank event, this will be non-null.
@@ -155,6 +156,7 @@ struct dpu_crtc_frame_event {
  */
 struct dpu_crtc {
 	struct drm_crtc base;
+	struct drm_property *panel_hbm_property;
 	char name[DPU_CRTC_NAME_SIZE];
 
 	struct drm_pending_vblank_event *event;
@@ -225,6 +227,9 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	/* This frame wants the high brightness mode of the panel */
+	bool panel_hbm;
 };
 
 #define to_dpu_crtc_state(x) \

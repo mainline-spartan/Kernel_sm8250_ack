@@ -41,10 +41,15 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/msm_panel_hbm.h>
 
 static unsigned int mode = 1;
 module_param(mode, uint, 0444);
 MODULE_PARM_DESC(mode, "Panel mode: 0=1080x2400@60, 1=1080x2400@120 (default)");
+
+static bool hbm_slow;
+module_param(hbm_slow, bool, 0644);
+MODULE_PARM_DESC(hbm_slow, "Use this device's own, slower HBM commands");
 
 #define AMS662ZS01_MAX_BRIGHTNESS	2047	/* 4095 = HBM, not exposed */
 #define AMS662ZS01_DEFAULT_BRIGHTNESS	400
@@ -100,6 +105,7 @@ struct ams662zs01 {
 	bool on;
 	bool hbm;
 	bool fp_armed;		/* dim layer HBM: a finger press turns HBM on */
+	struct msm_panel_hbm frame_hbm;
 };
 
 /* The panel behind the vendor-compatible /sys/kernel/oplus_display nodes */
@@ -204,7 +210,7 @@ static int ams662zs01_off(struct ams662zs01 *ctx)
  * HBM and 0x51 then takes the 12-bit HBM level; 0x91/0x90 switch the ELVSS
  * setting with it. Leaving HBM restores the backlight level.
  */
-static int ams662zs01_send_hbm(struct ams662zs01 *ctx, bool on)
+static int ams662zs01_send_hbm_slow(struct ams662zs01 *ctx, bool on)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	u16 level = backlight_get_brightness(ctx->panel.backlight);
@@ -245,6 +251,38 @@ static int ams662zs01_send_hbm(struct ams662zs01 *ctx, bool on)
 	return ret;
 }
 
+/*
+ * The commands of another device with this panel (dsi_oppo21619samsung_ams662zs01).
+ * They take effect with one refresh. The ones above go through the normal
+ * maximum first and take 10 ms, which is visible.
+ */
+static int ams662zs01_send_hbm(struct ams662zs01 *ctx, bool on)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u16 level = backlight_get_brightness(ctx->panel.backlight);
+
+	if (hbm_slow)
+		return ams662zs01_send_hbm_slow(ctx, on);
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	if (on) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					     0xe0);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					     0x0f, 0xff);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					     0x20);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						 level >> 8, level & 0xff);
+	}
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	return dsi_ctx.accum_err;
+}
+
 static int ams662zs01_set_hbm(struct ams662zs01 *ctx, bool on)
 {
 	int ret = 0;
@@ -260,6 +298,17 @@ static int ams662zs01_set_hbm(struct ams662zs01 *ctx, bool on)
 	mutex_unlock(&ctx->hbm_lock);
 
 	return ret;
+}
+
+/* Frames that want HBM, see msm_panel_hbm.c */
+static bool ams662zs01_frame_hbm_is_on(struct msm_panel_hbm *hbm)
+{
+	return READ_ONCE(container_of(hbm, struct ams662zs01, frame_hbm)->hbm);
+}
+
+static int ams662zs01_frame_hbm_set(struct msm_panel_hbm *hbm, bool on)
+{
+	return ams662zs01_set_hbm(container_of(hbm, struct ams662zs01, frame_hbm), on);
 }
 
 static ssize_t hbm_show(struct kobject *kobj, struct kobj_attribute *attr,
@@ -371,6 +420,7 @@ static void ams662zs01_oplus_remove(void *data)
 {
 	struct kobject *kobj = data;
 
+	msm_panel_hbm_register(NULL);
 	misc_deregister(&ams662zs01_oplus_misc);
 	sysfs_remove_group(kobj, &ams662zs01_oplus_group);
 	kobject_put(kobj);
@@ -389,6 +439,9 @@ static int ams662zs01_oplus_add(struct device *dev, struct ams662zs01 *ctx)
 	if (!kobj)
 		return -ENOMEM;
 
+	ctx->frame_hbm.is_on = ams662zs01_frame_hbm_is_on;
+	ctx->frame_hbm.set = ams662zs01_frame_hbm_set;
+
 	ams662zs01_oplus = ctx;
 	ret = sysfs_create_group(kobj, &ams662zs01_oplus_group);
 	if (ret)
@@ -399,6 +452,8 @@ static int ams662zs01_oplus_add(struct device *dev, struct ams662zs01 *ctx)
 		sysfs_remove_group(kobj, &ams662zs01_oplus_group);
 		goto err_put;
 	}
+
+	msm_panel_hbm_register(&ctx->frame_hbm);
 
 	return devm_add_action_or_reset(dev, ams662zs01_oplus_remove, kobj);
 
