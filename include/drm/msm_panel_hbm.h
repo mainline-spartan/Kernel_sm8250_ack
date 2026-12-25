@@ -20,8 +20,7 @@ struct msm_panel_hbm {
 /* There is one such panel. NULL removes it. */
 void msm_panel_hbm_register(struct msm_panel_hbm *hbm);
 
-/* For the display driver, around the commit of a frame */
+/* For the display driver, right before it starts a frame */
 void msm_panel_hbm_prepare(struct drm_crtc *crtc, bool on);
-void msm_panel_hbm_complete(struct drm_crtc *crtc, bool on);
 
 #endif /* _MSM_PANEL_HBM_H_ */
