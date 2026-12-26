@@ -1657,6 +1657,10 @@ void mhi_reset_chan(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan)
 		return;
 
 	read_lock_bh(&mhi_cntrl->pm_lock);
+	if (!mhi_cntrl->mhi_ctxt) {
+		read_unlock_bh(&mhi_cntrl->pm_lock);
+		return;
+	}
 	mhi_event = &mhi_cntrl->mhi_event[mhi_chan->er_index];
 	er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[mhi_chan->er_index];
 

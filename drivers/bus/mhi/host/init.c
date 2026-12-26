@@ -610,6 +610,8 @@ int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 			  struct mhi_chan *mhi_chan)
 {
+	if (!mhi_cntrl->mhi_ctxt)
+		return;
 	struct mhi_ring *buf_ring;
 	struct mhi_ring *tre_ring;
 	struct mhi_chan_ctxt *chan_ctxt;

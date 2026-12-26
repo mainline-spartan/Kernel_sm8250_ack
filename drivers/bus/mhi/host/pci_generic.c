@@ -685,6 +685,7 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx55_flashless_info = {
 	.dma_data_width = 32,
 	.mru_default = 32768,
 	.sideband_wake = false,
+	.no_m3 = true,
 };
 
 static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
@@ -1381,6 +1382,7 @@ struct mhi_pci_device {
 	unsigned long status;
 	bool reset_on_remove;
 	bool flashless;
+	bool pci_kept_on;
 	unsigned int restarts;
 	unsigned long start_deadline;
 	struct notifier_block reboot_nb;
@@ -2122,6 +2124,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (info == &mhi_qcom_sdx55_flashless_info) {
 		device_set_wakeup_enable(&pdev->dev, true);
 		pci_d3cold_disable(pdev);
+		/*
+		 * Match OEM kona-pcie.dtsi (no-l0s) and avoid L1.2 exit-timing
+		 * Link Down (broken_l1ss_resume, T_POWER_ON = 0 us); keep L1 and
+		 * L1.1 enabled for low s2idle drain.
+		 */
+		pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
+					     PCIE_LINK_STATE_L1_2 |
+					     PCIE_LINK_STATE_L1_2_PCIPM);
 	}
 
 	if (info->edl_trigger)
@@ -2401,7 +2411,17 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 	}
 
 pci_suspend:
-	pci_disable_device(pdev);
+	/*
+	 * When D3cold is disabled for a flashless modem, keep it in D0 with
+	 * bus mastering intact so the live PCIe link does not drop on wake.
+	 */
+	if (mhi_pdev->flashless && pdev->no_d3cold) {
+		pci_save_state(pdev);
+		mhi_pdev->pci_kept_on = true;
+	} else {
+		pci_disable_device(pdev);
+		mhi_pdev->pci_kept_on = false;
+	}
 	pci_wake_from_d3(pdev, true);
 
 	return 0;
@@ -2417,10 +2437,14 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
-	err = pci_enable_device(pdev);
-	if (err) {
-		mhi_pci_log_failure(mhi_pdev, "runtime_resume_pci");
-		goto err_recovery;
+	if (mhi_pdev->pci_kept_on) {
+		mhi_pdev->pci_kept_on = false;
+	} else {
+		err = pci_enable_device(pdev);
+		if (err) {
+			mhi_pci_log_failure(mhi_pdev, "runtime_resume_pci");
+			goto err_recovery;
+		}
 	}
 
 	pci_set_master(pdev);
