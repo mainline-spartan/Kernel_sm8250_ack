@@ -1856,6 +1856,7 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
 	struct dw_pcie *pci = pcie->pci;
 	struct dw_pcie_rp *pp = &pci->pp;
+	unsigned long flags;
 	u32 val;
 	int ret;
 
@@ -1882,6 +1883,15 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 		return ret;
 	}
 
+	/*
+	 * Block concurrent config-space accesses (e.g. MHI health_check or
+	 * failure logging) while clocks and GDSC are off; reading DBI/cfg0
+	 * unclocked hangs the SM8250 AXI bus and silently resets the SoC.
+	 */
+	raw_spin_lock_irqsave(&pci_lock, flags);
+	WRITE_ONCE(pci->resetting, true);
+	raw_spin_unlock_irqrestore(&pci_lock, flags);
+
 	qcom_pcie_host_deinit(pp);
 
 	ret = qcom_pcie_host_init(pp);
@@ -1891,6 +1901,11 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	}
 
 	ret = dw_pcie_setup_rc(pp);
+
+	raw_spin_lock_irqsave(&pci_lock, flags);
+	WRITE_ONCE(pci->resetting, false);
+	raw_spin_unlock_irqrestore(&pci_lock, flags);
+
 	if (ret)
 		return ret;
 

@@ -745,7 +745,7 @@ static void __iomem *dw_pcie_other_conf_map_bus(struct pci_bus *bus,
 	 * the system from triggering an SError if the link goes down
 	 * after this check is performed.
 	 */
-	if (!dw_pcie_link_up(pci))
+	if (READ_ONCE(pci->resetting) || !dw_pcie_link_up(pci))
 		return NULL;
 
 	busdev = PCIE_ATU_BUS(bus->number) | PCIE_ATU_DEV(PCI_SLOT(devfn)) |
@@ -831,7 +831,7 @@ void __iomem *dw_pcie_own_conf_map_bus(struct pci_bus *bus, unsigned int devfn, 
 	struct dw_pcie_rp *pp = bus->sysdata;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 
-	if (PCI_SLOT(devfn) > 0)
+	if (PCI_SLOT(devfn) > 0 || READ_ONCE(pci->resetting))
 		return NULL;
 
 	return pci->dbi_base + where;

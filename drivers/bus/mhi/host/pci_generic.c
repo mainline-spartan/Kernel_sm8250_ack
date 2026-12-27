@@ -1438,7 +1438,10 @@ static void mhi_pci_log_failure(struct mhi_pci_device *mhi_pdev,
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
 	struct pci_dev *bridge = pci_upstream_bridge(pdev);
 	u16 vendor = 0, lnksta = 0, lnkctl = 0, devsta = 0, sltsta = 0;
-	int vret;
+	u16 ep_lnksta = 0, ep_lnkctl = 0, ep_devsta = 0;
+	u32 rc_l1ss_ctl1 = 0, rc_l1ss_ctl2 = 0, ep_l1ss_ctl1 = 0;
+	u32 rc_aer_uncor = 0, rc_aer_cor = 0;
+	int vret, pos;
 	bool alive, bridge_dllla = false;
 	unsigned long flags;
 
@@ -1459,19 +1462,48 @@ static void mhi_pci_log_failure(struct mhi_pci_device *mhi_pdev,
 		pcie_capability_read_word(bridge, PCI_EXP_DEVSTA, &devsta);
 		pcie_capability_read_word(bridge, PCI_EXP_SLTSTA, &sltsta);
 		bridge_dllla = !!(lnksta & PCI_EXP_LNKSTA_DLLLA);
+		pos = pci_find_ext_capability(bridge, PCI_EXT_CAP_ID_L1SS);
+		if (pos) {
+			pci_read_config_dword(bridge, pos + PCI_L1SS_CTL1,
+					      &rc_l1ss_ctl1);
+			pci_read_config_dword(bridge, pos + PCI_L1SS_CTL2,
+					      &rc_l1ss_ctl2);
+		}
+		pos = pci_find_ext_capability(bridge, PCI_EXT_CAP_ID_ERR);
+		if (pos) {
+			pci_read_config_dword(bridge, pos + PCI_ERR_UNCOR_STATUS,
+					      &rc_aer_uncor);
+			pci_read_config_dword(bridge, pos + PCI_ERR_COR_STATUS,
+					      &rc_aer_cor);
+		}
+	}
+
+	if (alive) {
+		pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &ep_lnksta);
+		pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &ep_lnkctl);
+		pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &ep_devsta);
+		pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_L1SS);
+		if (pos)
+			pci_read_config_dword(pdev, pos + PCI_L1SS_CTL1,
+					      &ep_l1ss_ctl1);
 	}
 
 	dev_err(&pdev->dev,
-		"MHI failure (%s): vendor=0x%04x(rc=%d) pdev_state=%s rpm_en=%d rpm_auto=%d rpm_active=%d bridge[lnksta=0x%04x(dllla=%d,spd=%u,w=%u) lnkctl=0x%04x devsta=0x%04x sltsta=0x%04x]\n",
+		"MHI failure (%s): vendor=0x%04x(rc=%d) pdev_state=%s rpm_en=%d rpm_auto=%d rpm_active=%d wake=%d pend=%d bridge[lnksta=0x%04x(dllla=%d,spd=%u,w=%u) lnkctl=0x%04x devsta=0x%04x sltsta=0x%04x l1ss=0x%08x/0x%08x aer=0x%08x/0x%08x] ep[lnksta=0x%04x lnkctl=0x%04x devsta=0x%04x l1ss=0x%08x]\n",
 		source ? source : "unknown",
 		vendor, vret, pci_power_name(pdev->current_state),
 		pm_runtime_enabled(&pdev->dev),
 		pdev->dev.power.runtime_auto,
 		pm_runtime_active(&pdev->dev),
+		atomic_read(&mhi_cntrl->dev_wake),
+		atomic_read(&mhi_cntrl->pending_pkts),
 		lnksta, bridge_dllla,
 		(unsigned int)FIELD_GET(PCI_EXP_LNKSTA_CLS, lnksta),
 		(unsigned int)FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta),
-		lnkctl, devsta, sltsta);
+		lnkctl, devsta, sltsta,
+		rc_l1ss_ctl1, rc_l1ss_ctl2,
+		rc_aer_uncor, rc_aer_cor,
+		ep_lnksta, ep_lnkctl, ep_devsta, ep_l1ss_ctl1);
 
 	mhi_log_error_regs(mhi_cntrl, source, alive && bridge_dllla);
 
@@ -1850,11 +1882,21 @@ static int mhi_pci_restart_flashless(struct mhi_pci_device *mhi_pdev)
 		}
 
 		/* Not reset yet, so do it now. The link goes down with it. */
-		if (mhi_pci_is_alive(mhi_cntrl)) {
-			dev_warn(&pdev->dev, "modem is not in its boot ROM (%d), resetting it\n",
-				 err);
-			mhi_soc_reset(mhi_cntrl);
-			msleep(MHI_POST_RESET_DELAY_MS);
+		{
+			struct pci_dev *bridge = pci_upstream_bridge(pdev);
+
+			if (bridge && pci_dev_trylock(bridge)) {
+				if (mhi_pci_is_alive(mhi_cntrl)) {
+					dev_warn(&pdev->dev,
+						 "modem is not in its boot ROM (%d), resetting it\n",
+						 err);
+					mhi_soc_reset(mhi_cntrl);
+					pci_dev_unlock(bridge);
+					msleep(MHI_POST_RESET_DELAY_MS);
+				} else {
+					pci_dev_unlock(bridge);
+				}
+			}
 		}
 	}
 
@@ -2125,11 +2167,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		device_set_wakeup_enable(&pdev->dev, true);
 		pci_d3cold_disable(pdev);
 		/*
-		 * Match OEM kona-pcie.dtsi (no-l0s) and avoid L1.2 exit-timing
-		 * Link Down (broken_l1ss_resume, T_POWER_ON = 0 us); keep L1 and
-		 * L1.1 enabled for low s2idle drain.
+		 * Match OEM kona-pcie.dtsi (no-l0s) and disable L1SS (L1.1 and
+		 * L1.2, ASPM and PCI-PM) to prevent REFCLK/PHY exit-timing
+		 * RxErr, CmpltTO and Link Down drops (broken_l1ss_resume,
+		 * T_POWER_ON = 0 us); keep L1.0 enabled so REFCLK stays live.
 		 */
 		pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S |
+					     PCIE_LINK_STATE_L1_1 |
+					     PCIE_LINK_STATE_L1_1_PCIPM |
 					     PCIE_LINK_STATE_L1_2 |
 					     PCIE_LINK_STATE_L1_2_PCIPM);
 	}

@@ -271,20 +271,19 @@ static void sahara_release_image(struct sahara_context *context)
 
 static void sahara_send_reset(struct sahara_context *context)
 {
-	int ret;
-
 	context->is_mem_dump_mode = false;
 	context->mem32 = false;
 	context->read_data_offset = 0;
 	context->read_data_length = 0;
 
-	context->tx[0]->cmd = cpu_to_le32(SAHARA_RESET_CMD);
-	context->tx[0]->length = cpu_to_le32(SAHARA_RESET_LENGTH);
-
-	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
-			    SAHARA_RESET_LENGTH, MHI_EOT);
-	if (ret)
-		dev_err(&context->mhi_dev->dev, "Unable to send reset response %d\n", ret);
+	/*
+	 * Sending SAHARA_RESET_CMD to SDX55M after a crash dump triggers a
+	 * fast self-reset sequence (~210 ms link retrain) that can cold-reset
+	 * the SM8250 host with empty pstore (even without loading SBL or after
+	 * a 3 s delay). Use host-initiated MHI SoC reset instead.
+	 */
+	dev_info(&context->mhi_dev->dev, "triggering MHI SoC reset\n");
+	mhi_soc_reset(context->mhi_dev->mhi_cntrl);
 }
 
 static void sahara_hello(struct sahara_context *context)
