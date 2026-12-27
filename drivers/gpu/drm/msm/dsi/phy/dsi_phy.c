@@ -849,13 +849,15 @@ int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_snapshot(struct msm_disp_state *disp_state, struct msm_dsi_phy *phy)
 {
+	/* The PHY registers may be unclocked while the PLL is switched off */
+	if (!phy->pll_on)
+		return;
+
 	msm_disp_snapshot_add_block(disp_state,
 			phy->base_size, phy->base,
 			"dsi%d_phy", phy->id);
 
-	/* Do not try accessing PLL registers if it is switched off */
-	if (phy->pll_on)
-		msm_disp_snapshot_add_block(disp_state,
+	msm_disp_snapshot_add_block(disp_state,
 			phy->pll_size, phy->pll_base,
 			"dsi%d_pll", phy->id);
 
