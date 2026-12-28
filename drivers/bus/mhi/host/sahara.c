@@ -271,6 +271,9 @@ static void sahara_release_image(struct sahara_context *context)
 
 static void sahara_send_reset(struct sahara_context *context)
 {
+	bool dump = context->is_mem_dump_mode;
+	int ret;
+
 	context->is_mem_dump_mode = false;
 	context->mem32 = false;
 	context->read_data_offset = 0;
@@ -281,9 +284,24 @@ static void sahara_send_reset(struct sahara_context *context)
 	 * fast self-reset sequence (~210 ms link retrain) that can cold-reset
 	 * the SM8250 host with empty pstore (even without loading SBL or after
 	 * a 3 s delay). Use host-initiated MHI SoC reset instead.
+	 *
+	 * On the EFS channel the modem is up and running and only syncs its
+	 * file system to the host. There the command just ends the session, a
+	 * SoC reset would restart a healthy modem after every sync.
 	 */
-	dev_info(&context->mhi_dev->dev, "triggering MHI SoC reset\n");
-	mhi_soc_reset(context->mhi_dev->mhi_cntrl);
+	if (dump && strcmp(context->mhi_dev->name, "EFS")) {
+		dev_info(&context->mhi_dev->dev, "triggering MHI SoC reset\n");
+		mhi_soc_reset(context->mhi_dev->mhi_cntrl);
+		return;
+	}
+
+	context->tx[0]->cmd = cpu_to_le32(SAHARA_RESET_CMD);
+	context->tx[0]->length = cpu_to_le32(SAHARA_RESET_LENGTH);
+
+	ret = mhi_queue_buf(context->mhi_dev, DMA_TO_DEVICE, context->tx[0],
+			    SAHARA_RESET_LENGTH, MHI_EOT);
+	if (ret)
+		dev_err(&context->mhi_dev->dev, "Unable to send reset response %d\n", ret);
 }
 
 static void sahara_hello(struct sahara_context *context)
@@ -609,6 +627,7 @@ static int sahara_send_mem_read(struct sahara_context *context, u64 addr, u64 le
 static int sahara_dump_begin(struct sahara_context *context, u64 table_addr,
 			     u64 table_len)
 {
+	context->is_mem_dump_mode = true;
 	context->dump_table_address = table_addr;
 	context->dump_table_length = table_len;
 
@@ -627,7 +646,6 @@ static int sahara_dump_begin(struct sahara_context *context, u64 table_addr,
 	context->dump_range_index = 0;
 	context->dump_range_offset = 0;
 
-	context->is_mem_dump_mode = true;
 	context->rx_size_requested = table_len;
 
 	return sahara_send_mem_read(context, table_addr, table_len);
