@@ -1043,6 +1043,15 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
 				mhi_chan = &mhi_cntrl->mhi_chan[chan];
 				if (!mhi_chan->configured)
 					break;
+				/*
+				 * The client answers from a worker. No suspend
+				 * before that: the answer would wait in the
+				 * ring and the device would give up.
+				 */
+				if (mhi_cntrl->no_m3 &&
+				    mhi_chan->dir == DMA_FROM_DEVICE)
+					pm_wakeup_dev_event(&mhi_cntrl->mhi_dev->dev,
+							    MHI_NO_M3_WAKE_MS, true);
 				parse_xfer_event(mhi_cntrl, local_rp, mhi_chan);
 			}
 			break;
@@ -1153,6 +1162,10 @@ void mhi_ev_task(unsigned long data)
 {
 	struct mhi_event *mhi_event = (struct mhi_event *)data;
 	struct mhi_controller *mhi_cntrl = mhi_event->mhi_cntrl;
+
+	/* Data for a sleeping host, e.g. a packet from the network */
+	if (mhi_cntrl->no_m3 && MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state))
+		mhi_trigger_resume(mhi_cntrl);
 
 	/* process all pending events */
 	spin_lock_bh(&mhi_event->lock);

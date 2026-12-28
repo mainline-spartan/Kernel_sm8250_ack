@@ -349,9 +349,21 @@ static inline bool mhi_is_active(struct mhi_controller *mhi_cntrl)
 		mhi_cntrl->dev_state <= MHI_STATE_M3_FAST);
 }
 
+/* Time for the clients to handle what the device has woken the host for */
+#define MHI_NO_M3_WAKE_MS				1000
+
 static inline void mhi_trigger_resume(struct mhi_controller *mhi_cntrl)
 {
-	pm_wakeup_event(&mhi_cntrl->mhi_dev->dev, 0);
+	/*
+	 * A device without M3 support stays in M0 while the host sleeps, and
+	 * its interrupt is the only way to call the host. A plain wakeup event
+	 * does not end suspend-to-idle, so report a hard one.
+	 */
+	if (mhi_cntrl->no_m3)
+		pm_wakeup_dev_event(&mhi_cntrl->mhi_dev->dev,
+				    MHI_NO_M3_WAKE_MS, true);
+	else
+		pm_wakeup_event(&mhi_cntrl->mhi_dev->dev, 0);
 	mhi_cntrl->runtime_get(mhi_cntrl);
 	mhi_cntrl->runtime_put(mhi_cntrl);
 }

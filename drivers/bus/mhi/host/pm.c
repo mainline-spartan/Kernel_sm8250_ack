@@ -1015,8 +1015,25 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 	 * directly.
 	 */
 	if (mhi_cntrl->no_m3) {
+		struct mhi_event *mhi_event = mhi_cntrl->mhi_event;
+		int i;
+
 		write_unlock_irq(&mhi_cntrl->pm_lock);
-		return mhi_pm_m0_transition(mhi_cntrl);
+		ret = mhi_pm_m0_transition(mhi_cntrl);
+		if (ret)
+			return ret;
+
+		/*
+		 * The device went on while the host was asleep. Its events are
+		 * in the rings, but their interrupts are gone. The handler only
+		 * looks at the rings in memory, not at the device.
+		 */
+		for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++)
+			if (!mhi_event->offload_ev)
+				mhi_irq_handler(mhi_cntrl->irq[mhi_event->irq],
+						mhi_event);
+
+		return 0;
 	}
 
 	/* Set MHI to M0 and wait for completion */
