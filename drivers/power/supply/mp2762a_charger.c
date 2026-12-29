@@ -99,6 +99,8 @@
 
 #define MP2762A_PERIOD			(10 * HZ)
 #define MP2762A_ENUM_TIME		(5 * HZ)
+#define MP2762A_BOOT_TIME		(30 * HZ)
+#define MP2762A_WEAK_TIME		(15 * 60 * HZ)
 #define MP2762A_GAUGE_RETRIES		3
 
 struct mp2762a {
@@ -121,6 +123,7 @@ struct mp2762a {
 	unsigned int cooling;
 	unsigned int fault;
 	unsigned long plugged;
+	unsigned long weak;
 	int start_percent;
 	int end_percent;
 	int health;
@@ -295,6 +298,7 @@ static int mp2762a_raise_iin(struct mp2762a *m, u32 ua)
 			dev_info(m->dev, "source is weak, %d mV at %u mA\n",
 				 uv / 1000, m->iin_ua / 1000);
 			m->source_ua = max(last, MP2762A_IIN_USB);
+			m->weak = jiffies;
 			return mp2762a_set_iin(m, m->source_ua);
 		}
 	}
@@ -569,7 +573,9 @@ static void mp2762a_work(struct work_struct *work)
 
 	if (m->online != !!(status & MP2762A_STATUS_ACOK)) {
 		m->online = !m->online;
-		m->plugged = jiffies;
+		/* While Android starts, a PC takes longer to set up USB */
+		m->plugged = time_before(jiffies, INITIAL_JIFFIES + MP2762A_BOOT_TIME) ?
+			     INITIAL_JIFFIES + MP2762A_BOOT_TIME : jiffies;
 		m->source_ua = MP2762A_IIN_MAX;
 		changed = true;
 		if (m->online) {
@@ -588,6 +594,11 @@ static void mp2762a_work(struct work_struct *work)
 			goto again;
 		goto unlock;
 	}
+
+	/* One dip must not slow down the whole charge: look again */
+	if (m->source_ua < MP2762A_IIN_MAX &&
+	    time_after(jiffies, m->weak + MP2762A_WEAK_TIME))
+		m->source_ua = MP2762A_IIN_MAX;
 
 	mp2762a_check_faults(m);
 	ret = mp2762a_update(m);
