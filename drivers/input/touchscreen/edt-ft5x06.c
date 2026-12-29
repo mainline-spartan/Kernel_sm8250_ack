@@ -26,6 +26,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
@@ -117,6 +118,11 @@ enum edt_ver {
 #define FT3658U_FOD_INFO_LEN		9
 #define FT3658U_GESTURE_DOUBLE_TAP	0x24
 #define FT3658U_GESTURE_FINGERPRINT	0x26
+/* In steps of 10 Hz; the vendor asks for 180 Hz with the panel at 120 Hz */
+#define FT3658U_REG_REPORT_RATE		0x88
+#define FT3658U_REPORT_RATE_180HZ	18
+/* 1 while a charger is connected: more filtering against its noise */
+#define FT3658U_REG_CHARGER		0x8b
 
 struct edt_reg_addr {
 	int reg_threshold;
@@ -183,6 +189,11 @@ struct edt_ft5x06_ts_data {
 	u16 fod_x, fod_y;
 	struct drm_panel_follower panel_follower;
 	struct wakeup_source *gesture_ws;
+
+	/* FT3658U: tell the chip about a charger */
+	struct notifier_block psy_nb;
+	struct work_struct charger_work;
+	int charger;
 };
 
 static int edt_ft3658u_enter_gestures(struct edt_ft5x06_ts_data *tsdata)
@@ -321,6 +332,47 @@ static void edt_ft3658u_gesture_irq(struct edt_ft5x06_ts_data *tsdata)
 	input_sync(tsdata->input);
 }
 
+/* Called with tsdata->mutex held, with the chip awake. */
+static void edt_ft3658u_set_charger(struct edt_ft5x06_ts_data *tsdata, bool force)
+{
+	int charger = power_supply_is_system_supplied() > 0;
+
+	if (charger == tsdata->charger && !force)
+		return;
+	if (!regmap_write(tsdata->regmap, FT3658U_REG_CHARGER, charger))
+		tsdata->charger = charger;
+}
+
+static void edt_ft3658u_charger_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(work, struct edt_ft5x06_ts_data, charger_work);
+
+	mutex_lock(&tsdata->mutex);
+	if (!tsdata->gesture_mode)
+		edt_ft3658u_set_charger(tsdata, false);
+	mutex_unlock(&tsdata->mutex);
+}
+
+static int edt_ft3658u_psy_event(struct notifier_block *nb, unsigned long event,
+				 void *data)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(nb, struct edt_ft5x06_ts_data, psy_nb);
+
+	if (event == PSY_EVENT_PROP_CHANGED)
+		schedule_work(&tsdata->charger_work);
+	return NOTIFY_OK;
+}
+
+static void edt_ft3658u_psy_unreg(void *data)
+{
+	struct edt_ft5x06_ts_data *tsdata = data;
+
+	power_supply_unreg_notifier(&tsdata->psy_nb);
+	cancel_work_sync(&tsdata->charger_work);
+}
+
 static int edt_ft3658u_panel_prepared(struct drm_panel_follower *follower)
 {
 	struct edt_ft5x06_ts_data *tsdata =
@@ -328,6 +380,8 @@ static int edt_ft3658u_panel_prepared(struct drm_panel_follower *follower)
 
 	mutex_lock(&tsdata->mutex);
 	edt_ft3658u_update_gesture_mode(tsdata, false);
+	regmap_write(tsdata->regmap, FT3658U_REG_REPORT_RATE, FT3658U_REPORT_RATE_180HZ);
+	edt_ft3658u_set_charger(tsdata, true);
 	mutex_unlock(&tsdata->mutex);
 	return 0;
 }
@@ -535,6 +589,12 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		/* The FT5x26 send the y coordinate first */
 		if (tsdata->version == EV_FT)
 			swap(x, y);
+
+		/* FT3658U: eighths of a pixel, x in bits 7-5, y in bits 4-2 */
+		if (tsdata->has_gestures) {
+			x = x << 3 | buf[4] >> 5;
+			y = y << 3 | (buf[4] >> 2 & 0x07);
+		}
 
 		id = (buf[2] >> 4) & 0x0f;
 		if (id >= tsdata->max_support_points)
@@ -1625,6 +1685,16 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 			return dev_err_probe(&client->dev, error,
 					     "failed to follow the panel\n");
 		}
+
+		INIT_WORK(&tsdata->charger_work, edt_ft3658u_charger_work);
+		tsdata->psy_nb.notifier_call = edt_ft3658u_psy_event;
+		error = power_supply_reg_notifier(&tsdata->psy_nb);
+		if (!error)
+			error = devm_add_action_or_reset(&client->dev,
+							 edt_ft3658u_psy_unreg,
+							 tsdata);
+		if (error)
+			dev_warn(&client->dev, "no charger events: %d\n", error);
 	}
 
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
