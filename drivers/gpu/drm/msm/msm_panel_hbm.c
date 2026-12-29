@@ -26,9 +26,9 @@
 
 #define HBM_MAX_AHEAD	4
 
-static unsigned int enter = 1;
+static unsigned int enter;
 module_param(enter, uint, 0644);
-MODULE_PARM_DESC(enter, "Refreshes between the commands to enter HBM and the frame (default 1)");
+MODULE_PARM_DESC(enter, "Refreshes between the commands to enter HBM and the frame (default 0)");
 
 static unsigned int leave = 1;
 module_param(leave, uint, 0644);
