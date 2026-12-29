@@ -884,8 +884,8 @@
 		pinctrl-0 = <&ts_int_default &ts_reset_default>;
 		pinctrl-names = "default";
 
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <2400>;
+		touchscreen-size-x = <8640>;
+		touchscreen-size-y = <19200>;
 
 		/* Gestures while the panel is off (double tap, fingerprint area) */
 		panel = <&panel>;
