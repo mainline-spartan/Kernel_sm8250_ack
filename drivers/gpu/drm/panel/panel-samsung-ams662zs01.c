@@ -67,8 +67,9 @@ struct ams662zs01_desc {
 
 #define AMS662ZS01_MODE(hfp, refresh_hz)					\
 	{									\
-		.clock = (1080 + (hfp) + 10 + 40) * (2400 + 21 + 2 + 9) *	\
-			 (refresh_hz) / 1000,					\
+		/* Rounded up: Android cuts 119.9999 Hz to 119 */		\
+		.clock = DIV_ROUND_UP((1080 + (hfp) + 10 + 40) *		\
+				      (2400 + 21 + 2 + 9) * (refresh_hz), 1000),	\
 		.hdisplay = 1080,						\
 		.hsync_start = 1080 + (hfp),					\
 		.hsync_end = 1080 + (hfp) + 10,					\
