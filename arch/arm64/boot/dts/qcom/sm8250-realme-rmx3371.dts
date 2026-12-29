@@ -414,6 +414,8 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			/* Reference of the CPUs' current sensors, like L12A */
+			regulator-always-on;
 		};
 
 		vreg_l6a_1p2: ldo6 {
@@ -438,6 +440,11 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			/*
+			 * Reference of the CPUs' current sensors (vendor:
+			 * isens_vref_1p8). The USB PHY is the only other user.
+			 */
+			regulator-always-on;
 		};
 
 		/* panel VCI */
