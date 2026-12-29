@@ -86,6 +86,7 @@ struct dpu_encoder_phys;
  * @needs_single_flush:		Whether encoder slaves need to be flushed
  * @irq_enable:			Handler to enable all the encoder IRQs
  * @irq_disable:		Handler to disable all the encoder IRQs
+ * @update_refresh:		the refresh rate in cached_mode changed while enabled
  * @prepare_idle_pc:		phys encoder can update the vsync_enable status
  *                              on idle power collapse prepare
  * @restore:			Restore all the encoder configs.
@@ -109,6 +110,7 @@ struct dpu_encoder_phys_ops {
 	bool (*needs_single_flush)(struct dpu_encoder_phys *phys_enc);
 	void (*irq_enable)(struct dpu_encoder_phys *phys);
 	void (*irq_disable)(struct dpu_encoder_phys *phys);
+	void (*update_refresh)(struct dpu_encoder_phys *phys_enc);
 	void (*prepare_idle_pc)(struct dpu_encoder_phys *phys_enc);
 	void (*restore)(struct dpu_encoder_phys *phys);
 	int (*get_line_count)(struct dpu_encoder_phys *phys);

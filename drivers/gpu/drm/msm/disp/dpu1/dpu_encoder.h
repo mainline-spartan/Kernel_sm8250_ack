@@ -46,6 +46,9 @@ void dpu_encoder_toggle_vblank_for_crtc(struct drm_encoder *encoder,
 
 void dpu_encoder_prepare_for_kickoff(struct drm_encoder *encoder);
 
+void dpu_encoder_update_refresh(struct drm_encoder *drm_enc,
+				const struct drm_display_mode *mode);
+
 void dpu_encoder_trigger_kickoff_pending(struct drm_encoder *encoder);
 
 void dpu_encoder_kickoff(struct drm_encoder *encoder);

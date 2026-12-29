@@ -2128,6 +2128,29 @@ bool dpu_encoder_is_valid_for_commit(struct drm_encoder *drm_enc)
 }
 
 /**
+ * dpu_encoder_update_refresh - follow a refresh rate that changed without a modeset
+ * @drm_enc: encoder, enabled
+ * @mode: the new mode
+ */
+void dpu_encoder_update_refresh(struct drm_encoder *drm_enc,
+				const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys->ops.update_refresh ||
+		    drm_mode_vrefresh(&phys->cached_mode) == drm_mode_vrefresh(mode))
+			continue;
+
+		drm_mode_copy(&phys->cached_mode, mode);
+		phys->ops.update_refresh(phys);
+	}
+}
+
+/**
  * dpu_encoder_start_frame_done_timer - Start the encoder frame done timer
  * @drm_enc: Pointer to drm encoder structure
  */

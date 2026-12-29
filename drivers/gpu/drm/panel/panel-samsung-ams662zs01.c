@@ -15,8 +15,8 @@
  * sensor turns HBM on until the finger lifts.
  *
  * The vendor timings only differ in the frame rate register (0x60):
- * 0x08 = 120 Hz, 0x00 = 60 Hz. Command mode panels cannot switch modes at
- * runtime through DRM yet, so the mode is picked with a module parameter.
+ * 0x08 = 120 Hz, 0x00 = 60 Hz. It can change while the panel runs, see
+ * msm_panel_hbm.h. The front porch keeps the data rate of the link the same.
  */
 
 #include <linux/backlight.h>
@@ -45,7 +45,7 @@
 
 static unsigned int mode = 1;
 module_param(mode, uint, 0444);
-MODULE_PARM_DESC(mode, "Panel mode: 0=1080x2400@60, 1=1080x2400@120 (default)");
+MODULE_PARM_DESC(mode, "Preferred mode: 0=1080x2400@60, 1=1080x2400@120 (default)");
 
 static bool hbm_slow;
 module_param(hbm_slow, bool, 0644);
@@ -83,8 +83,8 @@ struct ams662zs01_desc {
 	}
 
 static const struct ams662zs01_desc ams662zs01_descs[] = {
-	{	/* vendor timing@1 */
-		.mode = AMS662ZS01_MODE(540, 60),
+	{	/* vendor timing@1, which has 540 and with it 3 % more data rate */
+		.mode = AMS662ZS01_MODE(510, 60),
 		.refresh = 0x00,
 	},
 	{	/* vendor timing@0 */
@@ -311,6 +311,43 @@ static int ams662zs01_frame_hbm_set(struct msm_panel_hbm *hbm, bool on)
 	return ams662zs01_set_hbm(container_of(hbm, struct ams662zs01, frame_hbm), on);
 }
 
+static int ams662zs01_get_refresh(struct msm_panel_hbm *hbm)
+{
+	struct ams662zs01 *ctx = container_of(hbm, struct ams662zs01, frame_hbm);
+
+	return drm_mode_vrefresh(&READ_ONCE(ctx->desc)->mode);
+}
+
+/* qcom,mdss-dsi-timing-switch-command. A panel that is off gets it when it starts. */
+static int ams662zs01_set_refresh(struct msm_panel_hbm *hbm, int hz)
+{
+	struct ams662zs01 *ctx = container_of(hbm, struct ams662zs01, frame_hbm);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	const struct ams662zs01_desc *desc = NULL;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ams662zs01_descs); i++)
+		if (drm_mode_vrefresh(&ams662zs01_descs[i].mode) == hz)
+			desc = &ams662zs01_descs[i];
+	if (!desc)
+		return -EINVAL;
+
+	mutex_lock(&ctx->hbm_lock);
+	if (ctx->on) {
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60, desc->refresh, 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	}
+	if (!dsi_ctx.accum_err)
+		WRITE_ONCE(ctx->desc, desc);
+	mutex_unlock(&ctx->hbm_lock);
+
+	return dsi_ctx.accum_err;
+}
+
 static ssize_t hbm_show(struct kobject *kobj, struct kobj_attribute *attr,
 			char *buf)
 {
@@ -441,6 +478,8 @@ static int ams662zs01_oplus_add(struct device *dev, struct ams662zs01 *ctx)
 
 	ctx->frame_hbm.is_on = ams662zs01_frame_hbm_is_on;
 	ctx->frame_hbm.set = ams662zs01_frame_hbm_set;
+	ctx->frame_hbm.get_refresh = ams662zs01_get_refresh;
+	ctx->frame_hbm.set_refresh = ams662zs01_set_refresh;
 
 	ams662zs01_oplus = ctx;
 	ret = sysfs_create_group(kobj, &ams662zs01_oplus_group);
@@ -536,9 +575,24 @@ static int ams662zs01_unprepare(struct drm_panel *panel)
 static int ams662zs01_get_modes(struct drm_panel *panel,
 				struct drm_connector *connector)
 {
-	struct ams662zs01 *ctx = to_ams662zs01(panel);
+	int i;
 
-	return drm_connector_helper_get_modes_fixed(connector, &ctx->desc->mode);
+	for (i = 0; i < ARRAY_SIZE(ams662zs01_descs); i++) {
+		struct drm_display_mode *m;
+
+		m = drm_mode_duplicate(connector->dev, &ams662zs01_descs[i].mode);
+		if (!m)
+			return -ENOMEM;
+		drm_mode_set_name(m);
+		if (i == mode)
+			m->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_probed_add(connector, m);
+	}
+
+	connector->display_info.width_mm = ams662zs01_descs[mode].mode.width_mm;
+	connector->display_info.height_mm = ams662zs01_descs[mode].mode.height_mm;
+
+	return ARRAY_SIZE(ams662zs01_descs);
 }
 
 static const struct drm_panel_funcs ams662zs01_panel_funcs = {

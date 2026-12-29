@@ -463,6 +463,21 @@ static int dpu_kms_check_mode_changed(struct msm_kms *kms, struct drm_atomic_com
 	return 0;
 }
 
+/* See msm_atomic_only_refresh_changed(). After a modeset there is nothing left to do. */
+static void dpu_kms_update_refresh(struct drm_crtc *crtc)
+{
+	const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+	struct drm_encoder *encoder;
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+		if (encoder->encoder_type != DRM_MODE_ENCODER_DSI)
+			continue;
+
+		msm_panel_refresh_prepare(crtc, drm_mode_vrefresh(mode));
+		dpu_encoder_update_refresh(encoder, mode);
+	}
+}
+
 static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 {
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
@@ -472,6 +487,7 @@ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 		if (!crtc->state->active)
 			continue;
 
+		dpu_kms_update_refresh(crtc);
 		msm_panel_hbm_prepare(crtc, to_dpu_crtc_state(crtc->state)->panel_hbm);
 
 		trace_dpu_kms_commit(DRMID(crtc));

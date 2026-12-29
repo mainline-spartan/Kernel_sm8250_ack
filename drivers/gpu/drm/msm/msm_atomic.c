@@ -5,7 +5,12 @@
  */
 
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/msm_panel_hbm.h>
 
 #include "msm_atomic_trace.h"
 #include "msm_drv.h"
@@ -181,6 +186,75 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
 	return mask;
 }
 
+/*
+ * A command mode panel refreshes itself, from its own memory. If it can change
+ * its refresh rate while it runs and the data rate stays the same, nothing has
+ * to be switched off and on again for it. The horizontal front porch and the
+ * pixel clock are the only other differences between such modes.
+ */
+static bool msm_atomic_only_refresh_changed(const struct drm_crtc_state *old_state,
+					    const struct drm_crtc_state *new_state)
+{
+	struct drm_display_mode mode;
+	struct drm_encoder *encoder;
+
+	if (!new_state->mode_changed || new_state->active_changed ||
+	    new_state->connectors_changed || !old_state->active ||
+	    !old_state->enable || !new_state->enable)
+		return false;
+
+	drm_for_each_encoder_mask(encoder, new_state->crtc->dev, new_state->encoder_mask)
+		if (encoder->encoder_type != DRM_MODE_ENCODER_DSI)
+			return false;
+
+	drm_mode_init(&mode, &new_state->mode);
+	mode.clock = old_state->mode.clock;
+	mode.hsync_start = old_state->mode.hsync_start;
+	mode.hsync_end = old_state->mode.hsync_end;
+	mode.htotal = old_state->mode.htotal;
+
+	return drm_mode_equal(&mode, &old_state->mode) && msm_panel_can_set_refresh();
+}
+
+/* drm_atomic_helper_check(), but without a modeset for a new refresh rate */
+static int msm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_commit *state)
+{
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	struct drm_crtc *crtc;
+	u32 forced = 0;
+	int i, ret;
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i)
+		if (new_crtc_state->mode_changed)
+			forced |= drm_crtc_mask(crtc);
+
+	ret = drm_atomic_helper_check_modeset(dev, state);
+	if (ret)
+		return ret;
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i)
+		if (!(forced & drm_crtc_mask(crtc)) &&
+		    msm_atomic_only_refresh_changed(old_crtc_state, new_crtc_state))
+			new_crtc_state->mode_changed = false;
+
+	if (dev->mode_config.normalize_zpos) {
+		ret = drm_atomic_normalize_zpos(dev, state);
+		if (ret)
+			return ret;
+	}
+
+	ret = drm_atomic_helper_check_planes(dev, state);
+	if (ret)
+		return ret;
+
+	if (state->legacy_cursor_update)
+		state->async_update = !drm_atomic_helper_async_check(dev, state);
+
+	drm_self_refresh_helper_alter_state(state);
+
+	return 0;
+}
+
 int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -207,7 +281,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check(dev, state);
+	return msm_atomic_helper_check(dev, state);
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_commit *state)

@@ -65,3 +65,35 @@ void msm_panel_hbm_prepare(struct drm_crtc *crtc, bool on)
 	}
 	mutex_unlock(&hbm_lock);
 }
+
+/**
+ * msm_panel_can_set_refresh - whether the refresh rate can change without a modeset
+ */
+bool msm_panel_can_set_refresh(void)
+{
+	bool ret;
+
+	mutex_lock(&hbm_lock);
+	ret = hbm_panel && hbm_panel->set_refresh;
+	mutex_unlock(&hbm_lock);
+
+	return ret;
+}
+
+/**
+ * msm_panel_refresh_prepare - change the refresh rate before the next frame
+ * @crtc: the CRTC of the frame, active and with its vblank on
+ * @hz: the refresh rate of the mode of the CRTC
+ */
+void msm_panel_refresh_prepare(struct drm_crtc *crtc, int hz)
+{
+	mutex_lock(&hbm_lock);
+	if (hbm_panel && hbm_panel->set_refresh &&
+	    hbm_panel->get_refresh(hbm_panel) != hz) {
+		drm_crtc_wait_one_vblank(crtc);
+		hbm_panel->set_refresh(hbm_panel, hz);
+		/* The refresh that is running ends at the old rate */
+		drm_crtc_wait_one_vblank(crtc);
+	}
+	mutex_unlock(&hbm_lock);
+}
