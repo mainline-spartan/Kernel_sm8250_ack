@@ -32,6 +32,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 
 #include <linux/unaligned.h>
@@ -189,6 +190,10 @@ struct edt_ft5x06_ts_data {
 	u16 fod_x, fod_y;
 	struct drm_panel_follower panel_follower;
 	struct wakeup_source *gesture_ws;
+	/* Protects the two flags below */
+	spinlock_t gesture_lock;
+	bool gesture_suspended;
+	bool gesture_pending;
 
 	/* FT3658U: tell the chip about a charger */
 	struct notifier_block psy_nb;
@@ -288,6 +293,20 @@ static void edt_ft3658u_gesture_irq(struct edt_ft5x06_ts_data *tsdata)
 	u8 buf[FT3658U_GESTURE_OUT_LEN], fod[FT3658U_FOD_INFO_LEN];
 	unsigned int en;
 	bool wake = false;
+
+	/*
+	 * The interrupt that ends the sleep of the system comes before the I2C
+	 * controller can be used again: the reads below would fail, and the
+	 * gesture would be lost. Leave it to edt_ft5x06_ts_resume().
+	 */
+	spin_lock(&tsdata->gesture_lock);
+	if (tsdata->gesture_suspended) {
+		tsdata->gesture_pending = true;
+		spin_unlock(&tsdata->gesture_lock);
+		__pm_wakeup_event(tsdata->gesture_ws, 1000);
+		return;
+	}
+	spin_unlock(&tsdata->gesture_lock);
 
 	if (regmap_read(map, FT3658U_REG_GESTURE_EN, &en) || en != 1)
 		return;
@@ -1586,6 +1605,7 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&tsdata->mutex);
+	spin_lock_init(&tsdata->gesture_lock);
 	tsdata->client = client;
 	tsdata->input = input;
 	tsdata->factory_mode = false;
@@ -1724,8 +1744,12 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	int ret;
 
 	/* Waiting for gestures: stay powered, the interrupt wakes us. */
-	if (tsdata->gesture_mode)
+	if (tsdata->gesture_mode) {
+		spin_lock(&tsdata->gesture_lock);
+		tsdata->gesture_suspended = true;
+		spin_unlock(&tsdata->gesture_lock);
 		return 0;
+	}
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1767,10 +1791,22 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+	bool pending;
 	int ret = 0;
 
-	if (tsdata->gesture_mode)
+	/* The panel may have ended the gesture mode already: always clear these. */
+	spin_lock(&tsdata->gesture_lock);
+	pending = tsdata->gesture_pending;
+	tsdata->gesture_pending = false;
+	tsdata->gesture_suspended = false;
+	spin_unlock(&tsdata->gesture_lock);
+
+	if (tsdata->gesture_mode) {
+		/* Read the gesture that came during the sleep. */
+		if (pending)
+			irq_wake_thread(client->irq, tsdata);
 		return 0;
+	}
 
 	if (device_may_wakeup(dev))
 		return 0;
