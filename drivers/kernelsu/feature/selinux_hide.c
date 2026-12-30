@@ -1211,7 +1211,7 @@ static void avd_init(struct selinux_policy *policy, struct av_decision *avd)
     avd->flags = 0;
 }
 
-static void context_struct_compute_av(struct policydb *policydb, struct context *scontext, struct context *tcontext,
+static void ksu_context_struct_compute_av(struct policydb *policydb, struct context *scontext, struct context *tcontext,
                                       u16 tclass, struct av_decision *avd, struct extended_perms *xperms);
 
 /*
@@ -1248,7 +1248,7 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
         tcontextp = &lo_tcontext;
     }
 
-    context_struct_compute_av(policydb, &lo_scontext, tcontextp, tclass, &lo_avd, NULL);
+    ksu_context_struct_compute_av(policydb, &lo_scontext, tcontextp, tclass, &lo_avd, NULL);
 
     masked = ~lo_avd.allowed & avd->allowed;
 
@@ -1446,7 +1446,7 @@ static int constraint_expr_eval(struct policydb *policydb, struct context *scont
  * Compute access vectors and extended permissions based on a context
  * structure pair for the permissions in a particular class.
  */
-static void context_struct_compute_av(struct policydb *policydb, struct context *scontext, struct context *tcontext,
+static void ksu_context_struct_compute_av(struct policydb *policydb, struct context *scontext, struct context *tcontext,
                                       u16 tclass, struct av_decision *avd, struct extended_perms *xperms)
 {
     struct constraint_node *constraint;
@@ -1579,7 +1579,7 @@ static void __nocfi security_compute_av_user_with_policy(struct selinux_policy *
     if (context_struct_compute_av_fn) {
         context_struct_compute_av_fn(policydb, scontext, tcontext, tclass, avd, NULL);
     } else {
-        context_struct_compute_av(policydb, scontext, tcontext, tclass, avd, NULL);
+        ksu_context_struct_compute_av(policydb, scontext, tcontext, tclass, avd, NULL);
     }
 out:
     return;
