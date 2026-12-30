@@ -70,7 +70,7 @@
 		compatible = "simple-battery";
 		/* BLP887, two cells in series */
 		charge-full-design-microamp-hours = <2465000>;
-		constant-charge-current-max-microamp = <1000000>;
+		constant-charge-current-max-microamp = <1100000>;
 		/* 4.35 V per cell. The vendor goes to 4.438 V. */
 		constant-charge-voltage-max-microvolt = <8700000>;
 	};
@@ -1406,7 +1406,11 @@
 		monitored-battery = <&battery>;
 		power-supplies = <&pm8150b_typec>;
 		mps,fuel-gauge = <&fuel_gauge>;
-		input-current-limit-microamp = <1500000>;
+		/* vendor: 2 A in and 1.1 A into the battery from a 5 V charger */
+		input-current-limit-microamp = <2000000>;
+		/* conn_therm, next to the USB connector */
+		io-channels = <&pm8150b_adc ADC5_AMUX_THM3_100K_PU>;
+		io-channel-names = "port-temp";
 		#cooling-cells = <2>;
 	};
 };
