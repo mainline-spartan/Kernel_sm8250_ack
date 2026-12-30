@@ -1418,8 +1418,8 @@
 	 * AW8697 LRA driver (vendor kona-mtp.dtsi: IRQ GPIO47, reset GPIO72,
 	 * motor type 815, a 170 Hz LRA; f0 measures 173 Hz). The vendor driver
 	 * builds the tuning in; these are Awinic's defaults for a 170 Hz LRA,
-	 * as on the OnePlus 8 series. Full strength at 75 % gain is closest to
-	 * the stock ROM's vibration.
+	 * as on the OnePlus 8 series. Full strength at 75 % gain, close to the
+	 * stock ROM's vibration, is too strong in use: limit it to 50 %.
 	 */
 	haptics@5a {
 		compatible = "awinic,aw8697";
@@ -1441,7 +1441,7 @@
 		awinic,r-spare = /bits/ 8 <0x68>;
 		awinic,bemf-upper-threshold = <4104>;
 		awinic,bemf-lower-threshold = <1016>;
-		awinic,max-gain = /bits/ 8 <0x60>;
+		awinic,max-gain = /bits/ 8 <0x40>;
 	};
 };
 
