@@ -81,9 +81,12 @@
 /* A PC has set the phone up; USB 2 allows this much, and a hub no more */
 #define MP2762A_IIN_USB			500000
 /* The source is silent on CC and on D+/D-: a wall charger on a USB-A cable */
-#define MP2762A_IIN_WALL		1500000
+#define MP2762A_IIN_WALL		2000000
+/* What the boot loader sets, and the limit when the device tree has none */
+#define MP2762A_IIN_DEFAULT		1500000
 #define MP2762A_IIN_STEP		250000
-#define MP2762A_VIN_WEAK		4600000
+/* Two steps of the ADC above the input floor. The vendor stops at 4535 mV. */
+#define MP2762A_VIN_WEAK		4550000
 
 #define MP2762A_VBATT_STOP		8800000
 #define MP2762A_VBATT_RESUME		8600000
@@ -145,7 +148,7 @@ static const struct {
 } mp2762a_temp_steps[] = {
 	{ 0, 0 },
 	{ 100, 500000 },
-	{ 400, 1000000 },
+	{ 400, 1100000 },
 	{ 420, 700000 },
 	{ 435, 500000 },
 	{ 450, 300000 },
@@ -876,7 +879,7 @@ static void mp2762a_stop(void *data)
 	cancel_delayed_work_sync(&m->work);
 
 	/* As the boot loader leaves it. An empty battery needs the input to start. */
-	if (mp2762a_rest(m, MP2762A_IIN_WALL))
+	if (mp2762a_rest(m, MP2762A_IIN_DEFAULT))
 		dev_err(m->dev, "can't set the charger back\n");
 	if (m->online)
 		pm_relax(m->dev);
@@ -926,7 +929,7 @@ static int mp2762a_probe(struct i2c_client *client)
 		m->port_temp = NULL;
 	}
 
-	m->iin_max_ua = MP2762A_IIN_WALL;
+	m->iin_max_ua = MP2762A_IIN_DEFAULT;
 	device_property_read_u32(dev, "input-current-limit-microamp", &m->iin_max_ua);
 	m->iin_max_ua = clamp(m->iin_max_ua, MP2762A_IIN_USB, MP2762A_IIN_MAX);
 
